@@ -47,6 +47,104 @@ export type AgyStreamSample = {
 }
 
 const antigravityStreamSamples = new Map<string, AgyStreamSample>()
+const antigravityCtxWindowCache = new Map<string, { mtimeMs: number; window: number }>()
+
+/// 从 Antigravity SQLite `executor_metadata.data` protobuf 提取权威上下文上限（路径 #10.#2.#5，实测为 256000 / 512000）
+export function parseAntigravityExecutorContextWindow(raw: Uint8Array | string | null | undefined): number | null {
+  if (!raw) return null
+  const buf = typeof raw === 'string' ? new TextEncoder().encode(raw) : raw
+  const readVarint = (b: Uint8Array, pos: number): { val: bigint; next: number } | null => {
+    let val = 0n
+    let shift = 0n
+    let i = pos
+    while (i < b.length) {
+      const byte = b[i++]!
+      val |= BigInt(byte & 0x7f) << shift
+      if ((byte & 0x80) === 0) return { val, next: i }
+      shift += 7n
+      if (shift > 63n) return null
+    }
+    return null
+  }
+  const findBytes = (b: Uint8Array, target: number): Uint8Array | null => {
+    let off = 0
+    while (off < b.length) {
+      const tag = readVarint(b, off)
+      if (!tag) return null
+      off = tag.next
+      const fn = Number(tag.val >> 3n)
+      const wt = Number(tag.val & 7n)
+      if (wt === 0) {
+        const v = readVarint(b, off)
+        if (!v) return null
+        off = v.next
+      } else if (wt === 2) {
+        const l = readVarint(b, off)
+        if (!l) return null
+        off = l.next
+        const len = Number(l.val)
+        if (off + len > b.length) return null
+        const slice = b.subarray(off, off + len)
+        off += len
+        if (fn === target) return slice
+      } else if (wt === 1) off += 8
+      else if (wt === 5) off += 4
+      else return null
+    }
+    return null
+  }
+  const findVarint = (b: Uint8Array, target: number): number | null => {
+    let off = 0
+    while (off < b.length) {
+      const tag = readVarint(b, off)
+      if (!tag) return null
+      off = tag.next
+      const fn = Number(tag.val >> 3n)
+      const wt = Number(tag.val & 7n)
+      if (wt === 0) {
+        const v = readVarint(b, off)
+        if (!v) return null
+        off = v.next
+        if (fn === target) return Number(v.val)
+      } else if (wt === 2) {
+        const l = readVarint(b, off)
+        if (!l) return null
+        off = l.next + Number(l.val)
+      } else if (wt === 1) off += 8
+      else if (wt === 5) off += 4
+      else return null
+    }
+    return null
+  }
+  const f10 = findBytes(buf, 10)
+  if (!f10) return null
+  const f2 = findBytes(f10, 2)
+  if (!f2) return null
+  const limit = findVarint(f2, 5)
+  return limit !== null && limit >= 16_000 && limit <= 10_000_000 ? limit : null
+}
+
+function lookupAntigravityContextWindow(dbPath: string, key: string, mtimeMs: number): number | null {
+  const cached = antigravityCtxWindowCache.get(key)
+  if (cached && cached.mtimeMs === mtimeMs) return cached.window
+  if (!isSqliteAvailable()) return null
+  let db: ReturnType<typeof openDatabase> | null = null
+  try {
+    db = openDatabase(dbPath)
+    const rows = db.query<{ data: Uint8Array | string | null }>(
+      'SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1',
+    )
+    const win = parseAntigravityExecutorContextWindow(rows[0]?.data)
+    if (win !== null) {
+      antigravityCtxWindowCache.set(key, { mtimeMs, window: win })
+    }
+    return win
+  } catch {
+    return null
+  } finally {
+    db?.close()
+  }
+}
 
 type AgyStepMetaInfo = {
   startMs: number
@@ -953,9 +1051,9 @@ async function collectLiveAntigravityInputs(
       if (model !== null && contextTokens !== null && transcriptTps !== undefined) break
     }
 
+    const dbPath = join(home, '.gemini', s.dirName, 'conversations', `${s.id}.db`)
     let tokensPerSecond = transcriptTps
     if (nowMs - lastActivityMs <= genWinMs) {
-      const dbPath = join(home, '.gemini', s.dirName, 'conversations', `${s.id}.db`)
       const probe = inspectAntigravitySqliteStep(dbPath, `${s.dirName}:${s.id}`, nowMs)
       if (probe?.kind === 'streaming') {
         tokensPerSecond = probe.tps
@@ -969,6 +1067,8 @@ async function collectLiveAntigravityInputs(
       model = await getCachedAntigravityModel(s.id)
     }
 
+    const explicitCtxWindow = lookupAntigravityContextWindow(dbPath, `${s.dirName}:${s.id}`, s.mtimeMs)
+
     inputs.push({
       id: s.id,
       provider: 'antigravity',
@@ -976,7 +1076,7 @@ async function collectLiveAntigravityInputs(
       branch: null,
       model,
       contextTokens,
-      contextWindow: resolveLiveContextWindow(model, contextTokens),
+      contextWindow: resolveLiveContextWindow(model, contextTokens, explicitCtxWindow),
       startedMs: s.birthtimeMs,
       lastActivityMs,
       subagentActivityMs: [],

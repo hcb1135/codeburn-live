@@ -10,6 +10,7 @@ import {
   collectKimicodeInputs,
   collectLiveSessionInputs,
   filterExitedProviderSessions,
+  parseAntigravityExecutorContextWindow,
   parseCodexTail,
   resolveLiveContextWindow,
   scanTranscript,
@@ -403,6 +404,11 @@ describe('buildLiveSessions real-time token speed rollup', () => {
     expect(resolveLiveContextWindow('GLM-5.4', 58_250)).toBe(200_000)
     expect(resolveLiveContextWindow('GLM-5.4', 250_000)).toBe(1_000_000)
     expect(resolveLiveContextWindow('gemini-4-neon-xhigh', 392_871)).toBe(1_000_000)
+    // Antigravity executor_metadata #10.#2.#5 = 512000 权威上限
+    const execPb = new Uint8Array([0x52, 6, 0x12, 4, 0x28, 0x80, 0xa0, 0x1f])
+    const agyWin = parseAntigravityExecutorContextWindow(execPb)
+    expect(agyWin).toBe(512_000)
+    expect(resolveLiveContextWindow('gemini-4-neon-xhigh', 476_934, agyWin)).toBe(512_000)
   })
 
   it('uses full turn duration for multi-chunk Claude assistant messages with same id', async () => {

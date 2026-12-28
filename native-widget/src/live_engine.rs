@@ -170,6 +170,96 @@ fn normalize_display_model(raw: &str) -> String {
     }
 }
 
+/// 从 Antigravity SQLite `executor_metadata.data` protobuf 提取权威上下文上限（路径 #10.#2.#5，实测为 256000 / 512000 等，仅 ~18KB）
+fn parse_agy_executor_context_window(buf: &[u8]) -> Option<u64> {
+    fn read_varint(b: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+        let mut val: u64 = 0;
+        let mut shift: u32 = 0;
+        while pos < b.len() {
+            let byte = b[pos];
+            pos += 1;
+            val |= ((byte & 0x7f) as u64) << shift;
+            if (byte & 0x80) == 0 {
+                return Some((val, pos));
+            }
+            shift += 7;
+            if shift > 63 {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn find_bytes_field<'a>(b: &'a [u8], target: u64) -> Option<&'a [u8]> {
+        let mut off = 0usize;
+        while off < b.len() {
+            let (tag, next) = read_varint(b, off)?;
+            off = next;
+            let fn_num = tag >> 3;
+            let wt = tag & 7;
+            match wt {
+                0 => {
+                    let (_, next) = read_varint(b, off)?;
+                    off = next;
+                }
+                2 => {
+                    let (len, next) = read_varint(b, off)?;
+                    off = next;
+                    let len = len as usize;
+                    if off + len > b.len() {
+                        return None;
+                    }
+                    let slice = &b[off..off + len];
+                    off += len;
+                    if fn_num == target {
+                        return Some(slice);
+                    }
+                }
+                1 => off = off.checked_add(8)?,
+                5 => off = off.checked_add(4)?,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn find_varint_field(b: &[u8], target: u64) -> Option<u64> {
+        let mut off = 0usize;
+        while off < b.len() {
+            let (tag, next) = read_varint(b, off)?;
+            off = next;
+            let fn_num = tag >> 3;
+            let wt = tag & 7;
+            match wt {
+                0 => {
+                    let (v, next) = read_varint(b, off)?;
+                    off = next;
+                    if fn_num == target {
+                        return Some(v);
+                    }
+                }
+                2 => {
+                    let (len, next) = read_varint(b, off)?;
+                    off = next.checked_add(len as usize)?;
+                }
+                1 => off = off.checked_add(8)?,
+                5 => off = off.checked_add(4)?,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    let f10 = find_bytes_field(buf, 10)?;
+    let f2 = find_bytes_field(f10, 2)?;
+    let limit = find_varint_field(f2, 5)?;
+    if (16_000..=10_000_000).contains(&limit) {
+        Some(limit)
+    } else {
+        None
+    }
+}
+
 /// 从 Antigravity SQLite steps.metadata protobuf 提取字段时间戳与已提交输出 token（#1 开始时间，#7/#8 结束时间，#9.#3 输出总 token）
 #[derive(Debug, Default, Clone, Copy)]
 struct AgyStepMetaInfo {
@@ -440,6 +530,7 @@ pub struct NativeLiveEngine {
     agy_samples: HashMap<String, AgyStreamSample>,
     agy_model_cache: HashMap<String, String>,
     agy_model_cache_stamp: Option<(i64, u64)>,
+    agy_ctx_window_cache: HashMap<String, (i64, u64)>,
     proc_cache: Option<(i64, HashSet<String>)>,
 }
 
@@ -450,6 +541,7 @@ impl NativeLiveEngine {
             agy_samples: HashMap::new(),
             agy_model_cache: HashMap::new(),
             agy_model_cache_stamp: None,
+            agy_ctx_window_cache: HashMap::new(),
             proc_cache: None,
         }
     }
@@ -521,6 +613,31 @@ impl NativeLiveEngine {
             return Some(found);
         }
         None
+    }
+
+    fn lookup_agy_context_window(&mut self, db_path: &Path, key: &str, mtime_ms: i64) -> Option<u64> {
+        if let Some(&(cached_mtime, cached_win)) = self.agy_ctx_window_cache.get(key) {
+            if cached_mtime == mtime_ms {
+                return Some(cached_win);
+            }
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(db_path, flags).ok()?;
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(35));
+        let mut stmt = conn
+            .prepare_cached("SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1")
+            .ok()?;
+        let blob: Option<Vec<u8>> = stmt
+            .query_row([], |r| match r.get_ref(0) {
+                Ok(rusqlite::types::ValueRef::Blob(b)) => Ok(Some(b.to_vec())),
+                Ok(rusqlite::types::ValueRef::Text(t)) => Ok(Some(t.to_vec())),
+                _ => Ok(None),
+            })
+            .ok()
+            .flatten();
+        let win = blob.as_deref().and_then(parse_agy_executor_context_window)?;
+        self.agy_ctx_window_cache.insert(key.to_string(), (mtime_ms, win));
+        Some(win)
     }
 
     fn inspect_agy_sqlite_step(&mut self, db_path: &Path, key: &str, now_ms: i64) -> Option<AgySqliteProbe> {
@@ -725,14 +842,15 @@ impl NativeLiveEngine {
                 }
             }
 
+            let db_path = self
+                .home
+                .join(".gemini")
+                .join(cand.dir_name)
+                .join("conversations")
+                .join(format!("{}.db", cand.id));
+
             let mut tokens_per_second = transcript_tps;
             if now_ms - last_activity_ms <= gen_win_ms {
-                let db_path = self
-                    .home
-                    .join(".gemini")
-                    .join(cand.dir_name)
-                    .join("conversations")
-                    .join(format!("{}.db", cand.id));
                 if let Some(probe) = self.inspect_agy_sqlite_step(&db_path, &key, now_ms) {
                     match probe {
                         AgySqliteProbe::Streaming { tps, active_ms } => {
@@ -755,10 +873,16 @@ impl NativeLiveEngine {
                 model = self.lookup_cached_agy_model(&cand.id);
             }
 
-            let context_window = match (&model, context_tokens) {
+            // 优先从 Antigravity SQLite executor_metadata 读取真实每会话上下文上限（如 512K / 256K），再回退模型推测
+            let explicit_ctx_window = if db_path.is_file() {
+                self.lookup_agy_context_window(&db_path, &key, cand.mtime_ms)
+            } else {
+                None
+            };
+            let context_window = explicit_ctx_window.or_else(|| match (&model, context_tokens) {
                 (Some(m), Some(ctx)) => reported_context_window(m, ctx),
                 _ => None,
-            };
+            });
 
             out.push(LiveInput {
                 id: cand.id,
@@ -2326,5 +2450,12 @@ mod tests {
         // GLM-5.4 默认 200K，超出时自动上浮防止假 100%
         assert_eq!(reported_context_window("GLM-5.4", 58_250), Some(200_000));
         assert_eq!(reported_context_window("GLM-5.4", 260_000), Some(1_000_000));
+
+        // Antigravity executor_metadata protobuf 路径 #10.#2.#5 = 512000（varint: 0x80, 0xa0, 0x1f）
+        // f5: tag 0x28, value 512000 (0x80 0xa0 0x1f) -> 4 bytes
+        // f2: tag 0x12, len 4 -> 6 bytes
+        // f10: tag 0x52, len 6 -> 8 bytes
+        let exec_pb = [0x52u8, 6, 0x12, 4, 0x28, 0x80, 0xa0, 0x1f];
+        assert_eq!(parse_agy_executor_context_window(&exec_pb), Some(512_000));
     }
 }
