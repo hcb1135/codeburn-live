@@ -167,3 +167,11 @@ This derivative project is independently maintained by `hcb1135` and is **not af
 The pure native Rust/Win32/Direct2D widget in `native-widget/` uses open-source Rust crates under permissive licenses (MIT, Apache-2.0, BSD-3-Clause, CC0-1.0, Artistic-2.0, SQLite Public Domain), including `windows`, `rusqlite` (bundled SQLite), `notify`, `serde`, `serde_json`, `chrono`, `png`, `zstd`, and `winresource`.
 
 At **build time only**, `native-widget/build.rs` uses `resvg` (MPL-2.0) to rasterize provider SVG assets into static PNG bitmaps embedded into the binary. `resvg` is a Cargo `[build-dependencies]` tool and is not linked into the distributed runtime executable.
+
+---
+
+## Bundled Node.js Runtime (`resources/node/node.exe`)
+
+Windows installers built from `native-widget/` bundle an unmodified official Node.js runtime executable (`resources/node/node.exe`) so CodeBurn Live works out of the box without requiring a pre-installed Node.js environment on the host system.
+
+Node.js is licensed for use under the MIT License (Copyright OpenJS Foundation and Node.js contributors). The complete Node.js license and third-party dependency notices are distributed alongside the binary in `resources/node/LICENSE` (and available upstream at https://github.com/nodejs/node/blob/main/LICENSE).

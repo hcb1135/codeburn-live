@@ -46,26 +46,44 @@ impl CliLocator {
         }
         let cli_entry = cli_candidates.into_iter().find(|p| p.is_file())?;
 
-        // 2. 定位 Node 运行时（优先随包附带 node.exe，其次系统 PATH / 默认安装路径）
-        let mut node_candidates = vec![
-            exe_dir.join("resources").join("node").join("node.exe"),
-            exe_dir.join("node.exe"),
-            PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
-            PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"),
-        ];
-        if let Some(path_env) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_env) {
-                let p = dir.join("node.exe");
-                if p.is_file() {
-                    node_candidates.insert(1, p);
-                    break;
-                }
-            }
-        }
-        let node_exe = node_candidates.into_iter().find(|p| p.is_file())?;
+        // 2. 定位 Node 运行时（优先环境变量覆盖 -> 随包内置 resources/node/node.exe -> 系统 PATH / 默认路径）
+        let node_exe = resolve_node_exe(
+            &exe_dir,
+            std::env::var_os("CODEBURN_NODE_PATH").as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        )?;
 
         Some(Self { node_exe, cli_entry })
     }
+}
+
+fn resolve_node_exe(
+    exe_dir: &Path,
+    env_override: Option<&std::ffi::OsStr>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let mut node_candidates = Vec::new();
+    if let Some(raw) = env_override {
+        let s = raw.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            node_candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    node_candidates.push(exe_dir.join("resources").join("node").join("node.exe"));
+    node_candidates.push(exe_dir.join("node.exe"));
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let p = dir.join("node.exe");
+            if p.is_file() {
+                node_candidates.push(p);
+                break;
+            }
+        }
+    }
+    node_candidates.push(PathBuf::from(r"C:\Program Files\nodejs\node.exe"));
+    node_candidates.push(PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"));
+    node_candidates.into_iter().find(|p| p.is_file())
 }
 
 /// 启动秒开：直接用纯 Rust 读取 ~/.cache/codeburn/daily-cache.v*.json 与 status-snapshot.*.json（< 5ms，读完即释放，0 堆常驻）
@@ -412,5 +430,41 @@ impl WebDashboardLauncher {
 impl Drop for WebDashboardLauncher {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn prefers_bundled_node_over_path_and_system_installs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "codeburn-node-locator-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let bundled = tmp.join("resources").join("node").join("node.exe");
+        let path_dir = tmp.join("fake-path");
+        let path_node = path_dir.join("node.exe");
+        fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        fs::create_dir_all(&path_dir).unwrap();
+        fs::write(&bundled, b"bundled").unwrap();
+        fs::write(&path_node, b"path").unwrap();
+
+        let resolved = resolve_node_exe(&tmp, None, Some(path_dir.as_os_str()));
+        assert_eq!(resolved.as_deref(), Some(bundled.as_path()));
+
+        // 移除内置 node.exe 后回退到 PATH 中的 node.exe
+        let _ = fs::remove_file(&bundled);
+        let fallback = resolve_node_exe(&tmp, None, Some(path_dir.as_os_str()));
+        assert_eq!(fallback.as_deref(), Some(path_node.as_path()));
+
+        // 环境变量显式覆盖优先级最高
+        let overridden = resolve_node_exe(&tmp, Some(OsStr::new(&path_node)), None);
+        assert_eq!(overridden.as_deref(), Some(path_node.as_path()));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -126,6 +126,17 @@ Section "CodeBurn Live 原生核心" SecMain
   RMDir /r "$INSTDIR\locales"
   RMDir /r "$INSTDIR\resources\cli"
 
+  ; 若上次运行残留内置 Web 面板的 node.exe 句柄，仅精确释放安装目录内的内置 node.exe（绝不误杀宿主机其他 Node 进程）
+  Delete "$INSTDIR\resources\node\node.exe"
+  IfFileExists "$INSTDIR\resources\node\node.exe" 0 node_unlocked
+    DetailPrint "正在释放内置 Node 运行时进程..."
+    nsExec::ExecToLog `powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process node -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq '$INSTDIR\resources\node\node.exe' } | Stop-Process -Force"`
+    Pop $0
+    Sleep 300
+    Delete "$INSTDIR\resources\node\node.exe"
+  node_unlocked:
+  RMDir /r "$INSTDIR\resources\node"
+
   ; 复制原生 CodeBurn.exe 与自包含 CLI / Web Dashboard 资源
   File /r "${STAGE_DIR}\*.*"
 
@@ -164,6 +175,13 @@ Section "Uninstall"
   nsExec::ExecToLog 'taskkill /F /IM CodeBurn.exe'
   Pop $0
   Sleep 350
+
+  Delete "$INSTDIR\resources\node\node.exe"
+  IfFileExists "$INSTDIR\resources\node\node.exe" 0 un_node_unlocked
+    nsExec::ExecToLog `powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process node -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq '$INSTDIR\resources\node\node.exe' } | Stop-Process -Force"`
+    Pop $0
+    Sleep 300
+  un_node_unlocked:
 
   Delete "$DESKTOP\CodeBurn Live.lnk"
   RMDir /r "$SMPROGRAMS\CodeBurn"
