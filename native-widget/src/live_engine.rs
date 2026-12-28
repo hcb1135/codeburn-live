@@ -12,12 +12,18 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::types::{now_epoch_ms, parse_iso_ms, LiveSession, LiveSessionsBlock};
-use crate::win_util::home_dir;
+use crate::win_util::{home_dir, is_harness_process_running, snapshot_running_process_names};
 
 pub const LIVE_WINDOW_SECONDS: u64 = 600;
 pub const LIVE_GENERATING_WINDOW_SECONDS: u64 = 15;
+/// 当客户端进程已退出且会话无持续流式写入时，仅保留极短宽限（兼容 WSL/外部封装实时写入场景）
+const EXITED_PROCESS_GRACE_MS: i64 = 5_000;
 const TAIL_BYTES: u64 = 128 * 1024;
-const AGY_STREAM_BYTES_PER_TOKEN: f64 = 6.8;
+/// Antigravity 实测增量 protobuf step_payload 约 3.5~4.2 bytes/token，含固定包头 ~450B
+const AGY_STREAM_BYTES_PER_TOKEN: f64 = 4.0;
+const AGY_STREAM_HEADER_OVERHEAD_BYTES: i64 = 450;
+const AGY_STREAM_MIN_DT_MS: i64 = 250;
+const AGY_STREAM_STALL_EXPIRY_MS: i64 = 6_000;
 const MIN_REASONABLE_TS_MS: i64 = 1_000_000_000_000;
 
 fn clamp_live_tps(tokens: f64, duration_ms: i64) -> Option<f64> {
@@ -125,8 +131,15 @@ fn normalize_display_model(raw: &str) -> String {
     }
 }
 
-/// 从 Antigravity SQLite steps.metadata protobuf 提取 field 1 开始时间戳（支持 varint / ISO / Timestamp submessage）
-fn read_step_start_ms_from_metadata(buf: &[u8]) -> i64 {
+/// 从 Antigravity SQLite steps.metadata protobuf 提取字段时间戳与已提交输出 token（#1 开始时间，#7/#8 结束时间，#9.#3 输出总 token）
+#[derive(Debug, Default, Clone, Copy)]
+struct AgyStepMetaInfo {
+    start_ms: i64,
+    end_ms: i64,
+    output_tokens: u64,
+}
+
+fn parse_agy_step_metadata(buf: &[u8]) -> AgyStepMetaInfo {
     fn read_varint(b: &[u8], mut pos: usize) -> Option<(u64, usize)> {
         let mut val: u64 = 0;
         let mut shift: u32 = 0;
@@ -145,6 +158,83 @@ fn read_step_start_ms_from_metadata(buf: &[u8]) -> i64 {
         None
     }
 
+    fn decode_ts_bytes(slice: &[u8]) -> i64 {
+        if let Ok(as_text) = std::str::from_utf8(slice) {
+            if let Some(ms) = parse_iso_ms(as_text) {
+                return ms;
+            }
+        }
+        let mut sub_off = 0usize;
+        let mut secs: Option<u64> = None;
+        let mut nanos: u64 = 0;
+        while sub_off < slice.len() {
+            let Some((st, sn)) = read_varint(slice, sub_off) else { break };
+            sub_off = sn;
+            let fn_num = st >> 3;
+            let wt = st & 7;
+            match wt {
+                0 => {
+                    let Some((sv, sn2)) = read_varint(slice, sub_off) else { break };
+                    sub_off = sn2;
+                    if fn_num == 1 {
+                        secs = Some(sv);
+                    } else if fn_num == 2 {
+                        nanos = sv;
+                    }
+                }
+                2 => {
+                    let Some((sl, sn2)) = read_varint(slice, sub_off) else { break };
+                    sub_off = sn2.saturating_add(sl as usize);
+                }
+                1 => sub_off += 8,
+                5 => sub_off += 4,
+                _ => break,
+            }
+        }
+        if let Some(s) = secs {
+            let ms = (s as i64) * 1000 + (nanos as i64) / 1_000_000;
+            if ms > 0 {
+                return ms;
+            }
+        }
+        0
+    }
+
+    fn decode_usage_output_tokens(slice: &[u8]) -> u64 {
+        let mut sub_off = 0usize;
+        let mut total_out: Option<u64> = None;
+        let mut thinking_out: u64 = 0;
+        let mut resp_out: u64 = 0;
+        while sub_off < slice.len() {
+            let Some((st, sn)) = read_varint(slice, sub_off) else { break };
+            sub_off = sn;
+            let fn_num = st >> 3;
+            let wt = st & 7;
+            match wt {
+                0 => {
+                    let Some((sv, sn2)) = read_varint(slice, sub_off) else { break };
+                    sub_off = sn2;
+                    if fn_num == 3 {
+                        total_out = Some(sv);
+                    } else if fn_num == 9 {
+                        thinking_out = sv;
+                    } else if fn_num == 10 {
+                        resp_out = sv;
+                    }
+                }
+                2 => {
+                    let Some((sl, sn2)) = read_varint(slice, sub_off) else { break };
+                    sub_off = sn2.saturating_add(sl as usize);
+                }
+                1 => sub_off += 8,
+                5 => sub_off += 4,
+                _ => break,
+            }
+        }
+        total_out.unwrap_or_else(|| thinking_out.saturating_add(resp_out))
+    }
+
+    let mut info = AgyStepMetaInfo::default();
     let mut offset = 0usize;
     while offset < buf.len() {
         let Some((tag, next)) = read_varint(buf, offset) else { break };
@@ -155,9 +245,12 @@ fn read_step_start_ms_from_metadata(buf: &[u8]) -> i64 {
             0 => {
                 let Some((v, next)) = read_varint(buf, offset) else { break };
                 offset = next;
-                if field_num == 1 {
-                    let n = v as i64;
-                    return if n < MIN_REASONABLE_TS_MS { n * 1000 } else { n };
+                let n = v as i64;
+                let ms = if n < MIN_REASONABLE_TS_MS { n * 1000 } else { n };
+                if field_num == 1 && info.start_ms == 0 {
+                    info.start_ms = ms;
+                } else if (field_num == 7 || field_num == 8) && info.end_ms == 0 {
+                    info.end_ms = ms;
                 }
             }
             2 => {
@@ -169,46 +262,12 @@ fn read_step_start_ms_from_metadata(buf: &[u8]) -> i64 {
                 }
                 let slice = &buf[offset..offset + len];
                 offset += len;
-                if field_num == 1 {
-                    if let Ok(as_text) = std::str::from_utf8(slice) {
-                        if let Some(ms) = parse_iso_ms(as_text) {
-                            return ms;
-                        }
-                    }
-                    // Timestamp submessage: field 1 = seconds, field 2 = nanos
-                    let mut sub_off = 0usize;
-                    let mut secs: Option<u64> = None;
-                    let mut nanos: u64 = 0;
-                    while sub_off < slice.len() {
-                        let Some((st, sn)) = read_varint(slice, sub_off) else { break };
-                        sub_off = sn;
-                        let fn_num = st >> 3;
-                        let wt = st & 7;
-                        match wt {
-                            0 => {
-                                let Some((sv, sn2)) = read_varint(slice, sub_off) else { break };
-                                sub_off = sn2;
-                                if fn_num == 1 {
-                                    secs = Some(sv);
-                                } else if fn_num == 2 {
-                                    nanos = sv;
-                                }
-                            }
-                            2 => {
-                                let Some((sl, sn2)) = read_varint(slice, sub_off) else { break };
-                                sub_off = sn2 + sl as usize;
-                            }
-                            1 => sub_off += 8,
-                            5 => sub_off += 4,
-                            _ => break,
-                        }
-                    }
-                    if let Some(s) = secs {
-                        let ms = (s as i64) * 1000 + (nanos as i64) / 1_000_000;
-                        if ms > 0 {
-                            return ms;
-                        }
-                    }
+                if field_num == 1 && info.start_ms == 0 {
+                    info.start_ms = decode_ts_bytes(slice);
+                } else if (field_num == 7 || field_num == 8) && info.end_ms == 0 {
+                    info.end_ms = decode_ts_bytes(slice);
+                } else if field_num == 9 && info.output_tokens == 0 {
+                    info.output_tokens = decode_usage_output_tokens(slice);
                 }
             }
             1 => offset += 8,
@@ -216,15 +275,106 @@ fn read_step_start_ms_from_metadata(buf: &[u8]) -> i64 {
             _ => break,
         }
     }
-    0
+    info
 }
 
 #[derive(Debug, Clone)]
 struct AgyStreamSample {
     step_idx: i64,
-    payload_bytes: i64,
-    sampled_at_ms: i64,
+    /// 上一次实际完成增量测速时的字节锚点与时间戳（空轮询或 <250ms 跳过时绝不覆盖）
+    anchor_bytes: i64,
+    anchor_at_ms: i64,
+    /// 最近一次观察到 payload 增长的时间戳（用于 6s 停滞自动过期）
+    last_progress_at_ms: i64,
     smoothed_tps: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AgySqliteProbe {
+    /// step_type=15, status=2 正在流式生成中
+    Streaming { tps: Option<f64>, active_ms: i64 },
+    /// step_type=15 已完成（status!=2）：返回精确毫秒级完成时间与速率（若在活跃生成窗口内）
+    Completed { end_ms: i64, tps: Option<f64> },
+}
+
+/// 纯函数推进流式增量采样状态，避免 180ms/250ms 周期冲突吞字节、空轮询虚高尖峰与永不过期
+fn advance_agy_stream_sample(
+    prev: Option<&AgyStreamSample>,
+    step_idx: i64,
+    plen: i64,
+    start_ms: i64,
+    now_ms: i64,
+) -> (Option<f64>, AgyStreamSample, i64) {
+    if let Some(p) = prev.filter(|p| p.step_idx == step_idx) {
+        let delta_bytes = plen - p.anchor_bytes;
+        let dt_ms = now_ms - p.anchor_at_ms;
+        if delta_bytes > 0 && dt_ms >= AGY_STREAM_MIN_DT_MS {
+            let instant = clamp_live_tps(delta_bytes as f64 / AGY_STREAM_BYTES_PER_TOKEN, dt_ms);
+            let next_smooth = match instant {
+                Some(inst) => {
+                    if p.smoothed_tps > 0.0 {
+                        ((p.smoothed_tps * 0.35 + inst * 0.65) * 10.0).round() / 10.0
+                    } else {
+                        inst
+                    }
+                }
+                None => p.smoothed_tps,
+            };
+            let next = AgyStreamSample {
+                step_idx,
+                anchor_bytes: plen,
+                anchor_at_ms: now_ms,
+                last_progress_at_ms: now_ms,
+                smoothed_tps: next_smooth,
+            };
+            let tps = if next_smooth > 0.0 { Some(next_smooth) } else { None };
+            return (tps, next, now_ms);
+        }
+
+        if delta_bytes > 0 {
+            // 间隔 < 250ms：保留旧 anchor_bytes 与 anchor_at_ms 继续累计，绝不吞掉增量字节
+            let mut next = p.clone();
+            next.last_progress_at_ms = now_ms;
+            let tps = if p.smoothed_tps > 0.0 {
+                Some(p.smoothed_tps)
+            } else if plen > AGY_STREAM_HEADER_OVERHEAD_BYTES && start_ms > 0 && now_ms > start_ms {
+                clamp_live_tps(
+                    (plen - AGY_STREAM_HEADER_OVERHEAD_BYTES) as f64 / AGY_STREAM_BYTES_PER_TOKEN,
+                    now_ms - start_ms,
+                )
+            } else {
+                None
+            };
+            return (tps, next, now_ms);
+        }
+
+        // delta_bytes == 0：流式刷盘间隙，不推进 anchor_at_ms / last_progress_at_ms，超过 6s 真正过期
+        let stall_ms = now_ms - p.last_progress_at_ms;
+        let tps = if p.smoothed_tps > 0.0 && stall_ms <= AGY_STREAM_STALL_EXPIRY_MS {
+            Some(p.smoothed_tps)
+        } else {
+            None
+        };
+        return (tps, p.clone(), p.last_progress_at_ms);
+    }
+
+    // 首次采样该 step：仅当已累计足够字节时用 start_ms 估算起步速率，否则等待下一个增长窗口
+    let initial_tps = if plen > AGY_STREAM_HEADER_OVERHEAD_BYTES + 64 && start_ms > 0 && now_ms > start_ms {
+        clamp_live_tps(
+            (plen - AGY_STREAM_HEADER_OVERHEAD_BYTES) as f64 / AGY_STREAM_BYTES_PER_TOKEN,
+            now_ms - start_ms,
+        )
+    } else {
+        None
+    };
+    let sample = AgyStreamSample {
+        step_idx,
+        anchor_bytes: plen,
+        anchor_at_ms: now_ms,
+        last_progress_at_ms: now_ms,
+        smoothed_tps: initial_tps.unwrap_or(0.0),
+    };
+    (initial_tps, sample, now_ms)
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +391,8 @@ struct LiveInput {
     subagent_activity_ms: Vec<i64>,
     subagent_models: Vec<String>,
     tokens_per_second: Option<f64>,
+    /// 该会话最后一条事件是否明确处于已结束态（如 DSH turn/end、Codex task_complete）
+    turn_ended: bool,
 }
 
 /// 高性能纯原生实时会话与速度采集器（全进程内运行，无 Node 子进程，单次采集 ~2–15ms）
@@ -249,6 +401,7 @@ pub struct NativeLiveEngine {
     agy_samples: HashMap<String, AgyStreamSample>,
     agy_model_cache: HashMap<String, String>,
     agy_model_cache_stamp: Option<(i64, u64)>,
+    proc_cache: Option<(i64, HashSet<String>)>,
 }
 
 impl NativeLiveEngine {
@@ -258,7 +411,19 @@ impl NativeLiveEngine {
             agy_samples: HashMap::new(),
             agy_model_cache: HashMap::new(),
             agy_model_cache_stamp: None,
+            proc_cache: None,
         }
+    }
+
+    fn running_processes(&mut self, now_ms: i64) -> Option<HashSet<String>> {
+        if let Some((at, ref set)) = self.proc_cache {
+            if now_ms - at <= 1_000 {
+                return Some(set.clone());
+            }
+        }
+        let fresh = snapshot_running_process_names()?;
+        self.proc_cache = Some((now_ms, fresh.clone()));
+        Some(fresh)
     }
 
     pub fn collect(&mut self) -> LiveSessionsBlock {
@@ -274,7 +439,11 @@ impl NativeLiveEngine {
         self.collect_zcode(now_ms, window_ms, &mut inputs);
 
         // 清理超期流式采样表项，防止内存累积
-        self.agy_samples.retain(|_, v| now_ms - v.sampled_at_ms <= 60_000);
+        self.agy_samples.retain(|_, v| now_ms - v.last_progress_at_ms <= 60_000);
+
+        if let Some(running) = self.running_processes(now_ms) {
+            filter_exited_provider_sessions(&mut inputs, &running, now_ms);
+        }
 
         build_live_sessions(inputs, now_ms, LIVE_WINDOW_SECONDS)
     }
@@ -315,7 +484,7 @@ impl NativeLiveEngine {
         None
     }
 
-    fn measure_agy_streaming_tps(&mut self, db_path: &Path, key: &str, now_ms: i64) -> Option<f64> {
+    fn inspect_agy_sqlite_step(&mut self, db_path: &Path, key: &str, now_ms: i64) -> Option<AgySqliteProbe> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(db_path, flags).ok()?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(35));
@@ -343,53 +512,32 @@ impl NativeLiveEngine {
             self.agy_samples.remove(key);
             return None;
         };
-        if status != 2 {
-            self.agy_samples.remove(key);
-            return None;
+        let meta = meta_bytes.as_deref().map(parse_agy_step_metadata).unwrap_or_default();
+
+        if status == 2 {
+            let prev = self.agy_samples.get(key);
+            let (tps, next_sample, active_ms) =
+                advance_agy_stream_sample(prev, idx, plen, meta.start_ms, now_ms);
+            self.agy_samples.insert(key.to_string(), next_sample);
+            return Some(AgySqliteProbe::Streaming { tps, active_ms });
         }
 
-        let mut tps: Option<f64> = None;
-        if let Some(prev) = self.agy_samples.get(key) {
-            if prev.step_idx == idx {
-                let dt_ms = now_ms - prev.sampled_at_ms;
-                let delta_bytes = plen - prev.payload_bytes;
-                if delta_bytes > 0 && dt_ms >= 220 {
-                    if let Some(instant) = clamp_live_tps(delta_bytes as f64 / AGY_STREAM_BYTES_PER_TOKEN, dt_ms) {
-                        tps = Some(if prev.smoothed_tps > 0.0 {
-                            ((prev.smoothed_tps * 0.35 + instant * 0.65) * 10.0).round() / 10.0
-                        } else {
-                            instant
-                        });
-                    }
-                } else if prev.smoothed_tps > 0.0 && dt_ms <= 6000 {
-                    tps = Some(prev.smoothed_tps);
-                }
-            }
-        }
-
-        if tps.is_none() && plen > 64 {
-            if let Some(mb) = meta_bytes.as_deref() {
-                let start_ms = read_step_start_ms_from_metadata(mb);
-                if start_ms > 0 && now_ms > start_ms {
-                    tps = clamp_live_tps(plen as f64 / AGY_STREAM_BYTES_PER_TOKEN, now_ms - start_ms);
-                }
-            }
-        }
-
-        let prev_smooth = self.agy_samples.get(key).map(|p| p.smoothed_tps).unwrap_or(0.0);
-        if plen > 0 || prev_smooth > 0.0 {
-            self.agy_samples.insert(
-                key.to_string(),
-                AgyStreamSample {
-                    step_idx: idx,
-                    payload_bytes: plen,
-                    sampled_at_ms: now_ms,
-                    smoothed_tps: tps.unwrap_or(prev_smooth),
-                },
-            );
-        }
-
-        tps
+        // step_type=15 已结束：清理流式采样，并从 metadata 提取精确毫秒起止时间与输出 token
+        self.agy_samples.remove(key);
+        let gen_win_ms = (LIVE_GENERATING_WINDOW_SECONDS * 1000) as i64;
+        let tps = if meta.output_tokens > 0
+            && meta.start_ms > 0
+            && meta.end_ms > meta.start_ms
+            && now_ms - meta.end_ms <= gen_win_ms
+        {
+            clamp_live_tps(meta.output_tokens as f64, meta.end_ms - meta.start_ms)
+        } else {
+            None
+        };
+        Some(AgySqliteProbe::Completed {
+            end_ms: meta.end_ms,
+            tps,
+        })
     }
 
     fn collect_antigravity(&mut self, now_ms: i64, window_ms: i64, out: &mut Vec<LiveInput>) {
@@ -414,19 +562,22 @@ impl NativeLiveEngine {
             for entry in rd.flatten() {
                 let fname = entry.file_name();
                 let name = fname.to_string_lossy();
-                let cascade_id = if let Some(s) = name.strip_suffix(".db-wal") {
-                    s
-                } else if let Some(s) = name.strip_suffix(".db-shm") {
-                    s
+                // 严格排除 .db-shm：SQLite 任何只读打开都会刷新 -shm 的 mtime，导致自激死循环
+                let (cascade_id, is_wal) = if let Some(s) = name.strip_suffix(".db-wal") {
+                    (s, true)
                 } else if let Some(s) = name.strip_suffix(".db") {
-                    s
+                    (s, false)
                 } else if let Some(s) = name.strip_suffix(".pb") {
-                    s
+                    (s, false)
                 } else {
                     continue;
                 };
                 let Ok(meta) = entry.metadata() else { continue };
                 if !meta.is_file() {
+                    continue;
+                }
+                // 0 字节 .db-wal 是 checkpoint 截断后的空文件，不代表当前有写入
+                if is_wal && meta.len() == 0 {
                     continue;
                 }
                 let (mtime_ms, birth_ms) = file_times_ms(&meta);
@@ -454,6 +605,7 @@ impl NativeLiveEngine {
             }
         }
 
+        let gen_win_ms = (LIVE_GENERATING_WINDOW_SECONDS * 1000) as i64;
         for (key, cand) in sessions {
             let transcript_path = self
                 .home
@@ -475,8 +627,8 @@ impl NativeLiveEngine {
 
             let mut model: Option<String> = None;
             let mut context_tokens: Option<u64> = None;
-            let mut tokens_per_second: Option<f64> = None;
-            let last_activity_ms = cand.mtime_ms.max(t_mtime_ms);
+            let mut transcript_tps: Option<f64> = None;
+            let mut last_activity_ms = cand.mtime_ms.max(t_mtime_ms);
 
             if let Some(tail) = read_tail(&transcript_path, TAIL_BYTES) {
                 let mut next_step_ms: Option<i64> = None;
@@ -486,6 +638,7 @@ impl NativeLiveEngine {
                         continue;
                     }
                     let Ok(rec) = serde_json::from_str::<Value>(trimmed) else { continue };
+                    let rec_type = rec.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let created_ms = rec.get("created_at").and_then(|v| v.as_str()).and_then(parse_iso_ms);
                     if model.is_none() {
                         if let Some(m) = rec.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
@@ -501,9 +654,7 @@ impl NativeLiveEngine {
                             }
                         }
                     }
-                    if tokens_per_second.is_none()
-                        && rec.get("type").and_then(|v| v.as_str()) == Some("PLANNER_RESPONSE")
-                    {
+                    if transcript_tps.is_none() && rec_type == "PLANNER_RESPONSE" {
                         if let (Some(out_tok), Some(c_ms)) = (
                             rec.get("output_tokens").and_then(|v| v.as_u64()),
                             created_ms,
@@ -514,30 +665,49 @@ impl NativeLiveEngine {
                                     _ if t_mtime_ms > c_ms => t_mtime_ms,
                                     _ => 0,
                                 };
-                                if end_ms > c_ms {
-                                    tokens_per_second = clamp_live_tps(out_tok as f64, end_ms - c_ms);
+                                if end_ms > c_ms && now_ms - end_ms <= gen_win_ms {
+                                    transcript_tps = clamp_live_tps(out_tok as f64, end_ms - c_ms);
                                 }
                             }
                         }
                     }
-                    if let Some(c_ms) = created_ms {
-                        next_step_ms = Some(c_ms);
+                    // USER_INPUT 是用户空闲良久后才发出的下一轮输入，不能作为上一条 PLANNER_RESPONSE 的结束时间
+                    if rec_type != "USER_INPUT" {
+                        if let Some(c_ms) = created_ms {
+                            next_step_ms = Some(c_ms);
+                        }
+                    } else {
+                        next_step_ms = None;
                     }
-                    if model.is_some() && context_tokens.is_some() && tokens_per_second.is_some() {
+                    if model.is_some() && context_tokens.is_some() && transcript_tps.is_some() {
                         break;
                     }
                 }
             }
 
-            if now_ms - last_activity_ms <= (LIVE_GENERATING_WINDOW_SECONDS * 1000) as i64 {
+            let mut tokens_per_second = transcript_tps;
+            if now_ms - last_activity_ms <= gen_win_ms {
                 let db_path = self
                     .home
                     .join(".gemini")
                     .join(cand.dir_name)
                     .join("conversations")
                     .join(format!("{}.db", cand.id));
-                if let Some(streaming_tps) = self.measure_agy_streaming_tps(&db_path, &key, now_ms) {
-                    tokens_per_second = Some(streaming_tps);
+                if let Some(probe) = self.inspect_agy_sqlite_step(&db_path, &key, now_ms) {
+                    match probe {
+                        AgySqliteProbe::Streaming { tps, active_ms } => {
+                            tokens_per_second = tps;
+                            if active_ms > last_activity_ms {
+                                last_activity_ms = active_ms;
+                            }
+                        }
+                        AgySqliteProbe::Completed { end_ms, tps } => {
+                            // SQLite 权威确认模型已非流式：仅当精确完成时间仍在 15s 内才上报精确速率，避免工具执行期复用陈旧速率
+                            if end_ms > 0 {
+                                tokens_per_second = tps;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -563,6 +733,7 @@ impl NativeLiveEngine {
                 subagent_activity_ms: Vec::new(),
                 subagent_models: Vec::new(),
                 tokens_per_second,
+                turn_ended: false,
             });
         }
     }
@@ -631,10 +802,12 @@ impl NativeLiveEngine {
                     subagent_activity_ms: Vec::new(),
                     subagent_models: Vec::new(),
                     tokens_per_second: scan.tokens_per_second,
+                    turn_ended: false,
                 },
             );
         }
 
+        let mut sub_tps_sum: HashMap<String, f64> = HashMap::new();
         for sc in sidechains {
             if !parents.contains_key(&sc.session_id) {
                 let norm = sc.path.to_string_lossy().replace('\\', "/");
@@ -664,6 +837,7 @@ impl NativeLiveEngine {
                                     subagent_activity_ms: Vec::new(),
                                     subagent_models: Vec::new(),
                                     tokens_per_second: scan.tokens_per_second,
+                                    turn_ended: false,
                                 },
                             );
                         }
@@ -677,16 +851,23 @@ impl NativeLiveEngine {
                 }
                 if let Some(sc_tps) = sc.tps {
                     if now_ms - sc.mtime_ms <= (LIVE_GENERATING_WINDOW_SECONDS * 1000) as i64 {
-                        let parent_active =
-                            now_ms - parent.last_activity_ms <= (LIVE_GENERATING_WINDOW_SECONDS * 1000) as i64;
-                        let base = if parent_active {
-                            parent.tokens_per_second.unwrap_or(0.0)
-                        } else {
-                            0.0
-                        };
-                        parent.tokens_per_second = Some(((base + sc_tps) * 10.0).round() / 10.0);
+                        *sub_tps_sum.entry(sc.session_id.clone()).or_insert(0.0) += sc_tps;
                     }
                 }
+            }
+        }
+
+        // 统一汇总父会话与所有活跃子智能体速率（修复父会话空闲时多子智能体互相覆盖的 Bug）
+        for (sid, sub_sum) in sub_tps_sum {
+            if let Some(parent) = parents.get_mut(&sid) {
+                let parent_active =
+                    now_ms - parent.last_activity_ms <= (LIVE_GENERATING_WINDOW_SECONDS * 1000) as i64;
+                let base = if parent_active {
+                    parent.tokens_per_second.unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                parent.tokens_per_second = Some(((base + sub_sum) * 10.0).round() / 10.0);
             }
         }
 
@@ -722,81 +903,21 @@ impl NativeLiveEngine {
                 let path = entry.path();
                 let Some(tail) = read_tail(&path, TAIL_BYTES) else { continue };
 
-                let mut model: Option<String> = None;
-                let mut context_tokens: Option<u64> = None;
-                let mut tail_ts_ms: i64 = 0;
-                let mut latest_out: u64 = 0;
-                let mut latest_end_ms: i64 = 0;
-                let mut latest_start_ms: i64 = 0;
-
-                for line in tail.lines().rev() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Ok(rec) = serde_json::from_str::<Value>(trimmed) else { continue };
-                    let parsed_ts = rec.get("timestamp").and_then(|v| v.as_str()).and_then(parse_iso_ms);
-                    if tail_ts_ms == 0 {
-                        if let Some(ts) = parsed_ts {
-                            tail_ts_ms = ts;
-                        }
-                    }
-                    if model.is_none() {
-                        if let Some(m) = rec
-                            .pointer("/payload/model")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            model = Some(normalize_display_model(m));
-                        }
-                    }
-                    if context_tokens.is_none() {
-                        if let Some(tot) = rec
-                            .pointer("/payload/info/last_token_usage/total_tokens")
-                            .and_then(|v| v.as_u64())
-                        {
-                            context_tokens = Some(tot);
-                        }
-                    }
-                    if latest_out == 0
-                        && rec.pointer("/payload/type").and_then(|v| v.as_str()) == Some("token_count")
-                    {
-                        if let (Some(o), Some(ts)) = (
-                            rec.pointer("/payload/info/last_token_usage/output_tokens")
-                                .and_then(|v| v.as_u64()),
-                            parsed_ts,
-                        ) {
-                            if o > 0 {
-                                latest_out = o;
-                                latest_end_ms = ts;
-                            }
-                        }
-                    } else if latest_out > 0 && latest_start_ms == 0 {
-                        if let Some(ts) = parsed_ts {
-                            if ts < latest_end_ms {
-                                latest_start_ms = ts;
-                            }
-                        }
-                    }
-                    if tail_ts_ms > 0 && model.is_some() && context_tokens.is_some() && latest_start_ms > 0 {
-                        break;
-                    }
-                }
-
-                let last_activity_ms = mtime_ms.max(tail_ts_ms);
+                let parsed = parse_codex_tail(&tail);
+                let last_activity_ms = mtime_ms.max(parsed.tail_ts_ms);
                 if now_ms - last_activity_ms > window_ms {
                     continue;
                 }
 
-                let tps = if latest_out > 0 && latest_end_ms > latest_start_ms && latest_start_ms > 0 {
-                    clamp_live_tps(latest_out as f64, latest_end_ms - latest_start_ms)
-                } else {
-                    None
+                let gen_win_ms = (LIVE_GENERATING_WINDOW_SECONDS * 1000) as i64;
+                let tps = match (parsed.tps, parsed.latest_end_ms) {
+                    (Some(v), end_ms) if end_ms > 0 && now_ms - end_ms <= gen_win_ms => Some(v),
+                    _ => None,
                 };
 
                 let mut project = "codex".to_string();
                 let mut id = name.trim_end_matches(".jsonl").to_string();
-                if let Some(head) = read_head(&path, 4096) {
+                if let Some(head) = read_head(&path, 64 * 1024) {
                     if let Some(first) = head.lines().next() {
                         if let Ok(v) = serde_json::from_str::<Value>(first) {
                             if let Some(sid) = v.pointer("/payload/id").and_then(|x| x.as_str()) {
@@ -805,11 +926,19 @@ impl NativeLiveEngine {
                             if let Some(cwd) = v.pointer("/payload/cwd").and_then(|x| x.as_str()) {
                                 project = path_basename(cwd);
                             }
+                        } else {
+                            // 若首行 session_meta 超长被截断，回退提取前部 id 与 cwd 字段
+                            if let Some(sid) = extract_json_string_field(first, "id") {
+                                id = sid;
+                            }
+                            if let Some(cwd) = extract_json_string_field(first, "cwd") {
+                                project = path_basename(&cwd);
+                            }
                         }
                     }
                 }
 
-                let context_window = match (&model, context_tokens) {
+                let context_window = match (&parsed.model, parsed.context_tokens) {
                     (Some(m), Some(ctx)) => reported_context_window(m, ctx),
                     _ => None,
                 };
@@ -819,14 +948,15 @@ impl NativeLiveEngine {
                     provider: "codex".to_string(),
                     project,
                     branch: None,
-                    model,
-                    context_tokens,
+                    model: parsed.model,
+                    context_tokens: parsed.context_tokens,
                     context_window,
                     started_ms: birth_ms,
                     last_activity_ms,
                     subagent_activity_ms: Vec::new(),
                     subagent_models: Vec::new(),
                     tokens_per_second: tps,
+                    turn_ended: parsed.turn_ended,
                 });
             }
         }
@@ -855,17 +985,9 @@ impl NativeLiveEngine {
                 let mut best: Option<(PathBuf, u32, bool, i64, i64)> = None;
                 for f in file_rd.flatten() {
                     let fname = f.file_name().to_string_lossy().into_owned();
-                    let compressed = fname.ends_with(".zstd");
-                    let base = fname.trim_end_matches(".zstd");
-                    if !base.starts_with("session") || !base.ends_with(".jsonl") {
+                    let Some((ver, compressed)) = parse_dsh_session_filename(&fname) else {
                         continue;
-                    }
-                    let ver: u32 = base
-                        .trim_start_matches("session")
-                        .trim_end_matches(".jsonl")
-                        .trim_start_matches(['.', '-', '_', 'v'])
-                        .parse()
-                        .unwrap_or(1);
+                    };
                     let Ok(meta) = f.metadata() else { continue };
                     if !meta.is_file() {
                         continue;
@@ -883,136 +1005,27 @@ impl NativeLiveEngine {
                     }
                 }
                 let Some((file_path, _, compressed, mtime_ms, birth_ms)) = best else { continue };
-                let text = if compressed {
-                    File::open(&file_path)
-                        .ok()
-                        .and_then(|f| zstd::decode_all(f).ok())
-                        .map(|b| String::from_utf8_lossy(&b).into_owned())
-                } else {
-                    read_tail(&file_path, TAIL_BYTES)
-                };
-                let Some(content) = text else { continue };
-
-                let mut header_model: Option<String> = None;
-                let mut project = dir_name.clone();
-                let mut session_id = sname.trim_start_matches("session-").to_string();
-                let mut started_ms = birth_ms;
-
-                if let Some(first_line) = content.lines().next() {
-                    if let Ok(hv) = serde_json::from_str::<Value>(first_line) {
-                        if let Some(m) = hv.pointer("/data/model").and_then(|v| v.as_str()) {
-                            header_model = Some(normalize_display_model(m));
-                        }
-                        if let Some(cwd) = hv.get("cwd").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-                            project = path_basename(cwd);
-                        }
-                        if let Some(id) = hv.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                            session_id = id.to_string();
-                        }
-                        if let Some(t) = hv.get("time").and_then(|v| v.as_i64()) {
-                            if t > 0 {
-                                started_ms = if t < MIN_REASONABLE_TS_MS { t * 1000 } else { t };
-                            }
-                        }
-                    }
-                }
-
-                let mut model = header_model.clone();
-                let mut context_tokens: Option<u64> = None;
-                let mut tps: Option<f64> = None;
-                let mut last_event_ms: i64 = 0;
-
-                for line in content.lines().rev() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Ok(ev) = serde_json::from_str::<Value>(trimmed) else { continue };
-                    let ev_time = ev.get("time").and_then(|v| v.as_i64()).map(|t| {
-                        if t < MIN_REASONABLE_TS_MS { t * 1000 } else { t }
-                    });
-                    if last_event_ms == 0 {
-                        if let Some(t) = ev_time {
-                            last_event_ms = t;
-                        }
-                    }
-                    if model == header_model {
-                        if let Some(m) = ev
-                            .pointer("/data/message/source/model")
-                            .or_else(|| ev.pointer("/data/model"))
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            model = Some(normalize_display_model(m));
-                        }
-                    }
-                    let usage = ev.pointer("/data/usage").or_else(|| {
-                        if ev.pointer("/data/chunk/type").and_then(|v| v.as_str()) == Some("usage") {
-                            ev.pointer("/data/chunk/usage")
-                        } else {
-                            None
-                        }
-                    });
-                    if context_tokens.is_none() {
-                        if let Some(u) = usage {
-                            let tot = u.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0)
-                                + u.get("cacheReadTokens").and_then(|v| v.as_u64()).unwrap_or(0)
-                                + u.get("cacheWriteTokens").and_then(|v| v.as_u64()).unwrap_or(0)
-                                + u.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            if tot > 0 {
-                                context_tokens = Some(tot);
-                            }
-                        }
-                    }
-                    if tps.is_none() {
-                        if let (Some(u), Some(stream)) = (usage, ev.pointer("/data/stream").and_then(|v| v.as_array())) {
-                            if stream.len() >= 2 {
-                                let out_tok = u.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                                let s0 = stream.first().and_then(|x| x.get("time")).and_then(|v| v.as_i64());
-                                let s1 = stream
-                                    .last()
-                                    .and_then(|x| x.get("time"))
-                                    .and_then(|v| v.as_i64())
-                                    .or(ev_time);
-                                if let (Some(t0), Some(t1)) = (s0, s1) {
-                                    let t0_ms = if t0 < MIN_REASONABLE_TS_MS { t0 * 1000 } else { t0 };
-                                    let t1_ms = if t1 < MIN_REASONABLE_TS_MS { t1 * 1000 } else { t1 };
-                                    if out_tok > 0 && t1_ms > t0_ms && now_ms - t1_ms <= window_ms {
-                                        tps = clamp_live_tps(out_tok as f64, t1_ms - t0_ms);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if last_event_ms > 0 && model.is_some() && context_tokens.is_some() && tps.is_some() {
-                        break;
-                    }
-                }
-
-                // 严格校验内部事件时间戳，过滤旧文件 mtime 误报
-                if last_event_ms > 0 && now_ms - last_event_ms > window_ms {
+                let Some((header_line, tail_lines)) = read_dsh_header_and_tail(&file_path, compressed) else {
                     continue;
-                }
-                let effective_ms = if last_event_ms > 0 { last_event_ms } else { mtime_ms };
-                let context_window = match (&model, context_tokens) {
+                };
+
+                let Some(mut input) = parse_dsh_live_lines(
+                    header_line.as_deref(),
+                    &tail_lines,
+                    &dir_name,
+                    sname.trim_start_matches("session-"),
+                    mtime_ms,
+                    birth_ms,
+                    now_ms,
+                    window_ms,
+                ) else {
+                    continue;
+                };
+                input.context_window = match (&input.model, input.context_tokens) {
                     (Some(m), Some(ctx)) => reported_context_window(m, ctx),
                     _ => None,
                 };
-
-                out.push(LiveInput {
-                    id: session_id,
-                    provider: "dsh".to_string(),
-                    project,
-                    branch: None,
-                    model,
-                    context_tokens,
-                    context_window,
-                    started_ms,
-                    last_activity_ms: effective_ms,
-                    subagent_activity_ms: Vec::new(),
-                    subagent_models: Vec::new(),
-                    tokens_per_second: tps,
-                });
+                out.push(input);
             }
         }
     }
@@ -1051,20 +1064,48 @@ impl NativeLiveEngine {
                 let mut model: Option<String> = None;
                 let mut ctx_tok: Option<u64> = None;
                 let mut ctx_win: Option<u64> = None;
+                let mut latest_out: u64 = 0;
+                let mut latest_out_ms: i64 = 0;
+                let mut req_start_ms: i64 = 0;
                 if let Some(tail) = read_tail(&agents_dir.join("main").join("wire.jsonl"), TAIL_BYTES) {
                     for line in tail.lines().rev() {
                         let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
+                        let ev_time = rec.get("time").and_then(|v| v.as_i64()).map(|t| {
+                            if t < MIN_REASONABLE_TS_MS { t * 1000 } else { t }
+                        });
                         match rec.get("type").and_then(|v| v.as_str()) {
-                            Some("llm.request") if model.is_none() => {
-                                model = rec.get("model").and_then(|v| v.as_str()).map(normalize_display_model);
-                                ctx_win = rec.get("maxTokens").and_then(|v| v.as_u64());
+                            Some("llm.request") => {
+                                if model.is_none() {
+                                    model = rec.get("model").and_then(|v| v.as_str()).map(normalize_display_model);
+                                    ctx_win = rec.get("maxTokens").and_then(|v| v.as_u64());
+                                }
+                                if latest_out > 0 && req_start_ms == 0 {
+                                    if let Some(t) = ev_time {
+                                        if t < latest_out_ms {
+                                            req_start_ms = t;
+                                        }
+                                    }
+                                }
+                            }
+                            Some("usage.record") if latest_out == 0 => {
+                                let out_t = rec
+                                    .pointer("/usage/output")
+                                    .or_else(|| rec.pointer("/usage/output_tokens"))
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+                                if out_t > 0 {
+                                    if let Some(t) = ev_time {
+                                        latest_out = out_t;
+                                        latest_out_ms = t;
+                                    }
+                                }
                             }
                             Some("token_counting.measured") if ctx_tok.is_none() => {
                                 ctx_tok = rec.get("tokens").and_then(|v| v.as_u64());
                             }
                             _ => {}
                         }
-                        if model.is_some() && ctx_tok.is_some() {
+                        if model.is_some() && ctx_tok.is_some() && req_start_ms > 0 {
                             break;
                         }
                     }
@@ -1073,6 +1114,16 @@ impl NativeLiveEngine {
                     ctx_tok = None;
                     ctx_win = None;
                 }
+                let gen_win_ms = (LIVE_GENERATING_WINDOW_SECONDS * 1000) as i64;
+                let tps = if latest_out > 0
+                    && req_start_ms > 0
+                    && latest_out_ms > req_start_ms
+                    && now_ms - latest_out_ms <= gen_win_ms
+                {
+                    clamp_live_tps(latest_out as f64, latest_out_ms - req_start_ms)
+                } else {
+                    None
+                };
                 let sid = sess_entry
                     .file_name()
                     .to_string_lossy()
@@ -1090,7 +1141,8 @@ impl NativeLiveEngine {
                     last_activity_ms: main_ms,
                     subagent_activity_ms: sub_ms,
                     subagent_models: Vec::new(),
-                    tokens_per_second: None,
+                    tokens_per_second: tps,
+                    turn_ended: false,
                 });
             }
         }
@@ -1105,6 +1157,7 @@ impl NativeLiveEngine {
         let (db_m, _) = file_times_ms(&db_meta);
         let wal_m = fs::metadata(format!("{}-wal", db_path.display()))
             .ok()
+            .filter(|m| m.len() > 0)
             .map(|m| file_times_ms(&m).0)
             .unwrap_or(0);
         let cutoff = now_ms - window_ms;
@@ -1131,16 +1184,17 @@ impl NativeLiveEngine {
             })
             .ok();
         let Some(rows) = rows else { return };
+        let gen_win_ms = (LIVE_GENERATING_WINDOW_SECONDS * 1000) as i64;
         for row in rows.flatten() {
             let (id, directory, time_created, time_updated) = row;
             let mut usage_stmt = match conn.prepare(
-                "SELECT model_id, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, started_at, completed_at \
+                "SELECT model_id, input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, cache_creation_input_tokens, started_at, completed_at \
                  FROM model_usage WHERE session_id = ?1 ORDER BY started_at DESC, id DESC LIMIT 5",
             ) {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let usage_rows: Vec<(String, u64, u64, u64, u64, i64, Option<i64>)> = usage_stmt
+            let usage_rows: Vec<(String, u64, u64, u64, u64, u64, i64, Option<i64>)> = usage_stmt
                 .query_map([&id], |r| {
                     Ok((
                         r.get::<_, Option<String>>(0)?.unwrap_or_default(),
@@ -1148,8 +1202,9 @@ impl NativeLiveEngine {
                         r.get::<_, Option<i64>>(2)?.unwrap_or(0).max(0) as u64,
                         r.get::<_, Option<i64>>(3)?.unwrap_or(0).max(0) as u64,
                         r.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as u64,
-                        r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<i64>>(5)?.unwrap_or(0).max(0) as u64,
+                        r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                        r.get::<_, Option<i64>>(7)?,
                     ))
                 })
                 .ok()
@@ -1159,26 +1214,33 @@ impl NativeLiveEngine {
             let latest_any = usage_rows.first();
             let latest_nz = usage_rows
                 .iter()
-                .find(|r| r.1 > 0 || r.2 > 0 || r.3 > 0)
+                .find(|r| r.1 > 0 || r.2 > 0 || r.3 > 0 || r.4 > 0)
                 .or(latest_any);
-            let usage_ms = latest_any.map(|r| r.6.unwrap_or(r.5)).unwrap_or(0);
+            let usage_ms = latest_any.map(|r| r.7.unwrap_or(r.6)).unwrap_or(0);
             let last_activity_ms = time_updated.max(usage_ms);
             if now_ms - last_activity_ms > window_ms {
                 continue;
             }
-            let (model, context_tokens, tps) = if let Some(r) = latest_nz {
+            let (model, context_tokens) = if let Some(r) = latest_nz {
                 let m = if r.0.is_empty() { None } else { Some(normalize_display_model(&r.0)) };
-                let tot = r.1.max(r.3) + r.2 + r.4;
-                let end_at = r.6.unwrap_or(now_ms);
-                let speed = if r.2 > 0 && r.5 > 0 && end_at > r.5 {
-                    clamp_live_tps(r.2 as f64, end_at - r.5)
+                let tot = r.1.max(r.4) + r.2 + r.3 + r.5;
+                (m, if tot > 0 { Some(tot) } else { None })
+            } else {
+                (None, None)
+            };
+            // 仅使用最新一条 model_usage 算实时速率，包含 reasoning_tokens，绝不借用更早已完成行的旧速率
+            let tps = if let Some(r) = latest_any {
+                let gen_tok = r.2.saturating_add(r.3);
+                let end_at = r.7.unwrap_or(now_ms);
+                if gen_tok > 0 && r.6 > 0 && end_at > r.6 && now_ms - end_at <= gen_win_ms {
+                    clamp_live_tps(gen_tok as f64, end_at - r.6)
                 } else {
                     None
-                };
-                (m, if tot > 0 { Some(tot) } else { None }, speed)
+                }
             } else {
-                (None, None, None)
+                None
             };
+            let turn_ended = latest_any.is_some_and(|r| r.7.is_some());
             let project = if directory.is_empty() {
                 "zcode".to_string()
             } else {
@@ -1197,9 +1259,542 @@ impl NativeLiveEngine {
                 subagent_activity_ms: Vec::new(),
                 subagent_models: Vec::new(),
                 tokens_per_second: tps,
+                turn_ended,
             });
         }
     }
+}
+
+/// 过滤对应客户端/CLI 进程已彻底退出的幽灵会话
+fn filter_exited_provider_sessions(
+    inputs: &mut Vec<LiveInput>,
+    running_exes: &HashSet<String>,
+    now_ms: i64,
+) {
+    inputs.retain(|inp| {
+        if is_harness_process_running(running_exes, &inp.provider) {
+            return true;
+        }
+        // 进程未运行：若该轮已明确结束（turn/end、task_complete 等），立刻移除；
+        // 否则仅在最近 5s 内仍在持续写入时保留（兼容 WSL / 外部包装流式写入）
+        if inp.turn_ended {
+            return false;
+        }
+        let mut last_ms = inp.last_activity_ms;
+        for &sm in &inp.subagent_activity_ms {
+            if sm > last_ms {
+                last_ms = sm;
+            }
+        }
+        last_ms > 0 && now_ms - last_ms <= EXITED_PROCESS_GRACE_MS
+    });
+}
+
+fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let pos = raw.find(&needle)?;
+    let rest = &raw[pos + needle.len()..];
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in rest.chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+            continue;
+        }
+        if ch == '\\' {
+            esc = true;
+            continue;
+        }
+        if ch == '"' {
+            return if out.is_empty() { None } else { Some(out) };
+        }
+        out.push(ch);
+    }
+    None
+}
+
+#[derive(Debug, Default)]
+struct CodexTailInfo {
+    model: Option<String>,
+    context_tokens: Option<u64>,
+    tail_ts_ms: i64,
+    latest_end_ms: i64,
+    tps: Option<f64>,
+    turn_ended: bool,
+}
+
+/// 倒序解析 Codex rollout 尾部：优先使用精确落盘的 token_usage_record，并准确回溯到真实步骤起点边界
+fn parse_codex_tail(tail: &str) -> CodexTailInfo {
+    let mut info = CodexTailInfo::default();
+    let mut latest_out: u64 = 0;
+    let mut latest_end_ms: i64 = 0;
+    let mut latest_start_ms: i64 = 0;
+    let mut fallback_tc_out: u64 = 0;
+    let mut fallback_tc_end_ms: i64 = 0;
+    let mut fallback_tc_start_ms: i64 = 0;
+    let mut saw_first_event = false;
+
+    for line in tail.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<Value>(trimmed) else { continue };
+        let parsed_ts = rec.get("timestamp").and_then(|v| v.as_str()).and_then(parse_iso_ms);
+        let rec_type = rec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let ptype = rec.pointer("/payload/type").and_then(|v| v.as_str()).unwrap_or("");
+
+        if !saw_first_event {
+            saw_first_event = true;
+            if rec_type == "event_msg" && ptype == "task_complete" {
+                info.turn_ended = true;
+            }
+        }
+        if info.tail_ts_ms == 0 {
+            if let Some(ts) = parsed_ts {
+                info.tail_ts_ms = ts;
+            }
+        }
+        if info.model.is_none() {
+            if let Some(m) = rec
+                .pointer("/payload/model")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                info.model = Some(normalize_display_model(m));
+            }
+        }
+        if info.context_tokens.is_none() {
+            if let Some(tot) = rec
+                .pointer("/payload/info/last_token_usage/total_tokens")
+                .or_else(|| rec.pointer("/payload/usage/total_tokens"))
+                .and_then(|v| v.as_u64())
+            {
+                info.context_tokens = Some(tot);
+            }
+        }
+
+        let is_boundary = |ts: i64, end_ms: i64| -> bool {
+            if ts >= end_ms.saturating_sub(50) {
+                return false;
+            }
+            if rec_type == "turn_context" || rec_type == "token_usage_record" {
+                return true;
+            }
+            if rec_type == "response_item" {
+                if matches!(ptype, "custom_tool_call_output" | "function_call_output") {
+                    return true;
+                }
+                if ptype == "message"
+                    && rec.pointer("/payload/role").and_then(|v| v.as_str()) == Some("user")
+                {
+                    return true;
+                }
+            }
+            if rec_type == "event_msg" {
+                if matches!(
+                    ptype,
+                    "task_started"
+                        | "user_message"
+                        | "exec_command_end"
+                        | "mcp_tool_call_end"
+                        | "patch_apply_end"
+                ) {
+                    return true;
+                }
+                if ptype == "token_count" && rec.pointer("/payload/info").is_some_and(|v| !v.is_null()) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        if latest_out == 0 && rec_type == "token_usage_record" {
+            if let (Some(o), Some(ts)) = (
+                rec.pointer("/payload/usage/output_tokens").and_then(|v| v.as_u64()),
+                parsed_ts,
+            ) {
+                if o > 0 {
+                    latest_out = o;
+                    latest_end_ms = ts;
+                }
+            }
+        } else if latest_out > 0 && latest_start_ms == 0 {
+            if let Some(ts) = parsed_ts {
+                if is_boundary(ts, latest_end_ms) {
+                    latest_start_ms = ts;
+                }
+            }
+        }
+
+        if latest_out == 0 && fallback_tc_out == 0 && rec_type == "event_msg" && ptype == "token_count" {
+            if let (Some(o), Some(ts)) = (
+                rec.pointer("/payload/info/last_token_usage/output_tokens").and_then(|v| v.as_u64()),
+                parsed_ts,
+            ) {
+                if o > 0 {
+                    fallback_tc_out = o;
+                    fallback_tc_end_ms = ts;
+                }
+            }
+        } else if latest_out == 0 && fallback_tc_out > 0 && fallback_tc_start_ms == 0 {
+            if let Some(ts) = parsed_ts {
+                if is_boundary(ts, fallback_tc_end_ms) {
+                    fallback_tc_start_ms = ts;
+                }
+            }
+        }
+
+        if info.tail_ts_ms > 0
+            && info.model.is_some()
+            && info.context_tokens.is_some()
+            && (latest_start_ms > 0 || (latest_out == 0 && fallback_tc_start_ms > 0))
+        {
+            break;
+        }
+    }
+
+    let (out_tok, end_ms, start_ms) = if latest_out > 0 {
+        (latest_out, latest_end_ms, latest_start_ms)
+    } else {
+        (fallback_tc_out, fallback_tc_end_ms, fallback_tc_start_ms)
+    };
+    info.latest_end_ms = end_ms;
+    if out_tok > 0 && start_ms > 0 && end_ms > start_ms {
+        info.tps = clamp_live_tps(out_tok as f64, end_ms - start_ms);
+    }
+    info
+}
+
+/// 严格对齐 src/providers/dsh.ts 的 `SESSION_LOG_NAME` 版本号解析（无版本号为 v0）
+fn parse_dsh_session_filename(fname: &str) -> Option<(u32, bool)> {
+    let (base, compressed) = if let Some(b) = fname.strip_suffix(".zstd") {
+        (b, true)
+    } else {
+        (fname, false)
+    };
+    let rest = base.strip_prefix("session")?.strip_suffix(".jsonl")?;
+    if rest.is_empty() {
+        return Some((0, compressed));
+    }
+    let ver_str = rest.strip_prefix(".v")?;
+    let ver = ver_str.parse::<u32>().ok()?;
+    Some((ver, compressed))
+}
+
+/// 扫描独立拼接的 zstd 帧边界，安全忽略尾部写入撕裂的不完整帧（与 dsh.ts scanZstdFrames 严格一致）
+fn scan_zstd_frames(buf: &[u8]) -> Vec<(usize, usize)> {
+    const ZSTD_MAGIC: u32 = 0xFD2F_B528;
+    let mut frames = Vec::new();
+    let mut off = 0usize;
+    while off + 4 <= buf.len() {
+        let start = off;
+        let magic = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        if magic != ZSTD_MAGIC {
+            break;
+        }
+        off += 4;
+        if off >= buf.len() {
+            break;
+        }
+        let desc = buf[off];
+        off += 1;
+        if (desc & 24) != 0 {
+            break;
+        }
+        let csf = (desc >> 6) as usize;
+        let single_seg = (desc & 32) != 0;
+        let checksum = (desc & 4) != 0;
+        let dict_flag = (desc & 3) as usize;
+        let dict_bytes = if dict_flag == 3 { 4 } else { dict_flag };
+        let content_size_bytes = if csf == 0 {
+            if single_seg { 1 } else { 0 }
+        } else {
+            1usize << csf
+        };
+        let rem_hdr = (if single_seg { 0 } else { 1 }) + dict_bytes + content_size_bytes;
+        if off + rem_hdr > buf.len() {
+            break;
+        }
+        off += rem_hdr;
+        let mut complete = false;
+        while off + 3 <= buf.len() {
+            let bh = (buf[off] as usize)
+                | ((buf[off + 1] as usize) << 8)
+                | ((buf[off + 2] as usize) << 16);
+            off += 3;
+            let last_block = (bh & 1) != 0;
+            let block_type = (bh >> 1) & 3;
+            let block_size = bh >> 3;
+            if block_type == 3 {
+                complete = false;
+                break;
+            }
+            let payload_bytes = if block_type == 1 { 1 } else { block_size };
+            if off + payload_bytes > buf.len() {
+                complete = false;
+                break;
+            }
+            off += payload_bytes;
+            if last_block {
+                complete = true;
+                break;
+            }
+        }
+        if !complete {
+            break;
+        }
+        if checksum {
+            if off + 4 > buf.len() {
+                break;
+            }
+            off += 4;
+        }
+        frames.push((start, off));
+    }
+    frames
+}
+
+/// 仅解压第 0 帧（session header）与末尾 4 帧，避免每 180ms 全量解压数百帧且免疫写入撕裂
+fn read_dsh_header_and_tail(path: &Path, compressed: bool) -> Option<(Option<String>, Vec<String>)> {
+    if !compressed {
+        let header = read_head(path, 8192)
+            .and_then(|h| h.lines().find(|l| !l.trim().is_empty()).map(|s| s.to_string()));
+        let tail = read_tail(path, TAIL_BYTES)?;
+        let lines = tail
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        return Some((header, lines));
+    }
+
+    let bytes = fs::read(path).ok()?;
+    let frames = scan_zstd_frames(&bytes);
+    if frames.is_empty() {
+        return None;
+    }
+    let decode_frame = |(a, b): (usize, usize)| -> Option<String> {
+        zstd::decode_all(&bytes[a..b])
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
+    };
+    let header_line = decode_frame(frames[0])
+        .and_then(|t| t.lines().find(|l| !l.trim().is_empty()).map(|s| s.to_string()));
+    let tail_start = frames.len().saturating_sub(4);
+    let mut tail_lines = Vec::new();
+    for &fr in &frames[tail_start..] {
+        if let Some(t) = decode_frame(fr) {
+            for line in t.lines() {
+                if !line.trim().is_empty() {
+                    tail_lines.push(line.to_string());
+                }
+            }
+        }
+    }
+    Some((header_line, tail_lines))
+}
+
+fn dsh_usage_from_event(ev: &Value) -> Option<&Value> {
+    if let Some(u) = ev.pointer("/data/usage") {
+        return Some(u);
+    }
+    if ev.pointer("/data/chunk/type").and_then(|v| v.as_str()) == Some("usage") {
+        if let Some(u) = ev.pointer("/data/chunk/usage") {
+            return Some(u);
+        }
+    }
+    if let Some(stream) = ev.pointer("/data/stream").and_then(|v| v.as_array()) {
+        for item in stream.iter().rev() {
+            if item.get("type").and_then(|v| v.as_str()) == Some("chunk")
+                && item.pointer("/chunk/type").and_then(|v| v.as_str()) == Some("usage")
+            {
+                if let Some(u) = item.pointer("/chunk/usage") {
+                    return Some(u);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_dsh_live_lines(
+    header_line: Option<&str>,
+    tail_lines: &[String],
+    dir_name: &str,
+    fallback_id: &str,
+    mtime_ms: i64,
+    birth_ms: i64,
+    now_ms: i64,
+    window_ms: i64,
+) -> Option<LiveInput> {
+    let mut header_model: Option<String> = None;
+    let mut project = dir_name.to_string();
+    let mut session_id = fallback_id.to_string();
+    let mut started_ms = birth_ms;
+
+    if let Some(first_line) = header_line {
+        if let Ok(hv) = serde_json::from_str::<Value>(first_line) {
+            if let Some(m) = hv.pointer("/data/model").and_then(|v| v.as_str()) {
+                header_model = Some(normalize_display_model(m));
+            }
+            if let Some(cwd) = hv.get("cwd").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                project = path_basename(cwd);
+            }
+            if let Some(id) = hv.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                session_id = id.to_string();
+            }
+            if let Some(t) = hv
+                .get("createdAt")
+                .or_else(|| hv.get("time"))
+                .and_then(|v| v.as_i64())
+            {
+                if t > 0 {
+                    started_ms = if t < MIN_REASONABLE_TS_MS { t * 1000 } else { t };
+                }
+            }
+        }
+    }
+
+    let mut model = header_model.clone();
+    let mut model_from_event = false;
+    let mut context_tokens: Option<u64> = None;
+    let mut tps: Option<f64> = None;
+    let mut last_substantive_ms: i64 = 0;
+    let mut has_substantive_activity = false;
+    let mut turn_ended = false;
+    let mut saw_substantive_state = false;
+    let gen_win_ms = (LIVE_GENERATING_WINDOW_SECONDS * 1000) as i64;
+
+    for line in tail_lines.iter().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(trimmed) else { continue };
+        let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let ev_time = ev.get("time").and_then(|v| v.as_i64()).map(|t| {
+            if t < MIN_REASONABLE_TS_MS { t * 1000 } else { t }
+        });
+
+        let is_passive_config = matches!(
+            ev_type,
+            "session" | "model/selection" | "permission/preset" | "sandbox/mode" | "approval/policy"
+        );
+        let usage = dsh_usage_from_event(&ev);
+        let is_substantive = !is_passive_config
+            && (usage.is_some()
+                || matches!(
+                    ev_type,
+                    "user/message"
+                        | "assistant/message"
+                        | "assistant/attempt"
+                        | "assistant/chunk"
+                        | "turn/start"
+                        | "turn/end"
+                        | "step/start"
+                        | "step/end"
+                        | "tool/call"
+                        | "tool/result"
+                        | "job/registered"
+                        | "job/settled"
+                ));
+
+        if is_substantive {
+            has_substantive_activity = true;
+            if !saw_substantive_state {
+                saw_substantive_state = true;
+                turn_ended = ev_type == "turn/end";
+            }
+            if last_substantive_ms == 0 {
+                if let Some(t) = ev_time {
+                    last_substantive_ms = t;
+                }
+            }
+        }
+
+        if !model_from_event {
+            if let Some(m) = ev
+                .pointer("/data/message/source/model")
+                .or_else(|| ev.pointer("/data/model"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                model = Some(normalize_display_model(m));
+                model_from_event = true;
+            }
+        }
+        if context_tokens.is_none() {
+            if let Some(u) = usage {
+                let tot = u.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                    + u.get("cacheReadTokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                    + u.get("cacheWriteTokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                    + u.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                if tot > 0 {
+                    context_tokens = Some(tot);
+                }
+            }
+        }
+        if tps.is_none() {
+            if let (Some(u), Some(stream)) = (usage, ev.pointer("/data/stream").and_then(|v| v.as_array())) {
+                if stream.len() >= 2 {
+                    let out_tok = u.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let s0 = stream.first().and_then(|x| x.get("time")).and_then(|v| v.as_i64());
+                    let s1 = stream
+                        .last()
+                        .and_then(|x| x.get("time"))
+                        .and_then(|v| v.as_i64())
+                        .or(ev_time);
+                    if let (Some(t0), Some(t1)) = (s0, s1) {
+                        let t0_ms = if t0 < MIN_REASONABLE_TS_MS { t0 * 1000 } else { t0 };
+                        let t1_ms = if t1 < MIN_REASONABLE_TS_MS { t1 * 1000 } else { t1 };
+                        if out_tok > 0 && t1_ms > t0_ms && now_ms - t1_ms <= gen_win_ms {
+                            tps = clamp_live_tps(out_tok as f64, t1_ms - t0_ms);
+                        }
+                    }
+                }
+            }
+        }
+        if has_substantive_activity
+            && last_substantive_ms > 0
+            && model_from_event
+            && context_tokens.is_some()
+            && tps.is_some()
+        {
+            break;
+        }
+    }
+
+    // 过滤从未产生真实对话/调用的空初始化会话
+    if !has_substantive_activity {
+        return None;
+    }
+    if last_substantive_ms > 0 && now_ms - last_substantive_ms > window_ms {
+        return None;
+    }
+    let effective_ms = if last_substantive_ms > 0 {
+        last_substantive_ms
+    } else {
+        mtime_ms
+    };
+
+    Some(LiveInput {
+        id: session_id,
+        provider: "dsh".to_string(),
+        project,
+        branch: None,
+        model,
+        context_tokens,
+        context_window: None,
+        started_ms,
+        last_activity_ms: effective_ms,
+        subagent_activity_ms: Vec::new(),
+        subagent_models: Vec::new(),
+        tokens_per_second: tps,
+        turn_ended,
+    })
 }
 
 struct ClaudeScan {
@@ -1234,7 +1829,6 @@ fn scan_claude_transcript(path: &Path) -> ClaudeScan {
     let mut latest_end_ms: i64 = 0;
     let mut latest_start_ms: i64 = 0;
     let mut latest_msg_id: Option<String> = None;
-    let mut prev_entry_ms: i64 = 0;
 
     for line in text.lines().rev() {
         if !needs_identity && !needs_usage && latest_start_ms > 0 {
@@ -1279,14 +1873,12 @@ fn scan_claude_transcript(path: &Path) -> ClaudeScan {
             if latest_out > 0 && latest_start_ms == 0 {
                 if let Some(ems) = entry_ms {
                     let msg_id = msg.and_then(|m| m.get("id")).and_then(|v| v.as_str());
+                    // 同 message.id 的分片共享累计 output_tokens，必须跳过同一条消息的早期分片，回溯到消息开始前的上一事件
                     if is_asst && latest_msg_id.as_deref().is_some() && msg_id == latest_msg_id.as_deref() {
-                        prev_entry_ms = ems;
-                    } else {
-                        latest_start_ms = if prev_entry_ms > 0 && prev_entry_ms < latest_end_ms {
-                            prev_entry_ms
-                        } else {
-                            ems
-                        };
+                        continue;
+                    }
+                    if ems < latest_end_ms {
+                        latest_start_ms = ems;
                     }
                 }
             }
@@ -1517,6 +2109,7 @@ mod tests {
                     subagent_activity_ms: vec![],
                     subagent_models: vec![],
                     tokens_per_second: Some(145.6),
+                    turn_ended: false,
                 },
                 LiveInput {
                     id: "b".into(),
@@ -1531,6 +2124,7 @@ mod tests {
                     subagent_activity_ms: vec![],
                     subagent_models: vec![],
                     tokens_per_second: Some(80.0),
+                    turn_ended: false,
                 },
             ],
             now,
@@ -1541,5 +2135,102 @@ mod tests {
         assert_eq!(block.total_tokens_per_second, Some(145.6));
         assert_eq!(block.sessions[0].tokens_per_second, Some(145.6));
         assert_eq!(block.sessions[1].tokens_per_second, None);
+    }
+
+    #[test]
+    fn agy_stream_sample_does_not_swallow_short_intervals_or_reset_stall() {
+        let t0 = 1_700_000_000_000;
+        let (_, s0, _) = advance_agy_stream_sample(None, 10, 500, t0 - 1000, t0);
+        // 180ms 间隔增长 400B：< 250ms 不吞字节，保持 anchor_bytes = 500, anchor_at_ms = t0
+        let (_, s1, _) = advance_agy_stream_sample(Some(&s0), 10, 900, t0 - 1000, t0 + 180);
+        assert_eq!(s1.anchor_bytes, 500);
+        assert_eq!(s1.anchor_at_ms, t0);
+        // 再过 180ms（总 360ms）再增 400B -> 总增 800B / 4.0 = 200 tok / 0.36s ≈ 555.6 tok/s
+        let (tps2, s2, _) = advance_agy_stream_sample(Some(&s1), 10, 1300, t0 - 1000, t0 + 360);
+        assert!(tps2.unwrap_or(0.0) > 400.0);
+        assert_eq!(s2.anchor_bytes, 1300);
+        assert_eq!(s2.anchor_at_ms, t0 + 360);
+        // 空轮询 500ms 后不修改 anchor_at_ms 与 last_progress_at_ms，仍短暂保持平滑值
+        let (tps3, s3, _) = advance_agy_stream_sample(Some(&s2), 10, 1300, t0 - 1000, t0 + 860);
+        assert_eq!(tps3, tps2);
+        assert_eq!(s3.last_progress_at_ms, t0 + 360);
+        // 停滞超过 6000ms 必须过期归零（不再永不过期）
+        let (tps4, _, _) = advance_agy_stream_sample(Some(&s3), 10, 1300, t0 - 1000, t0 + 7000);
+        assert_eq!(tps4, None);
+    }
+
+    #[test]
+    fn codex_tail_uses_token_usage_record_and_step_boundaries() {
+        let tail = [
+            r#"{"timestamp":"2026-12-28T03:16:41.164Z","type":"response_item","payload":{"type":"custom_tool_call_output"}}"#,
+            r#"{"timestamp":"2026-12-28T03:16:41.166Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"output_tokens":142,"total_tokens":54571}}}}"#,
+            r#"{"timestamp":"2026-12-28T03:16:47.674Z","type":"event_msg","payload":{"type":"item_completed"}}"#,
+            r#"{"timestamp":"2026-12-28T03:16:47.678Z","type":"response_item","payload":{"type":"message","role":"assistant"}}"#,
+            r#"{"timestamp":"2026-12-28T03:16:47.680Z","type":"token_usage_record","payload":{"model":"gpt-6.3-astra","usage":{"output_tokens":204,"total_tokens":54897}}}"#,
+            r#"{"timestamp":"2026-12-28T03:16:47.681Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"output_tokens":204,"total_tokens":54897}}}}"#,
+            r#"{"timestamp":"2026-12-28T03:16:47.707Z","type":"event_msg","payload":{"type":"task_complete"}}"#,
+        ]
+        .join("\n");
+        let parsed = parse_codex_tail(&tail);
+        assert!(parsed.turn_ended);
+        assert_eq!(parsed.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(parsed.context_tokens, Some(54897));
+        // 204 tok / 6.514s ≈ 31.3 tok/s
+        let tps = parsed.tps.expect("expected valid codex tps");
+        assert!((tps - 31.3).abs() < 0.5, "got {tps}");
+    }
+
+    #[test]
+    fn dsh_filters_empty_sessions_ignores_model_selection_and_drops_exited_process() {
+        let now = 1_798_429_300_000i64;
+        let window_ms = 600_000i64;
+        let empty_lines = vec![
+            r#"{"type":"session","id":"s-empty","cwd":"F:\\WorkSpace\\FitX_Games"}"#.to_string(),
+            format!(r#"{{"type":"permission/preset","time":{}}}"#, now - 10_000),
+            format!(r#"{{"type":"model/selection","time":{}}}"#, now - 5_000),
+        ];
+        assert!(parse_dsh_live_lines(
+            Some(&empty_lines[0]),
+            &empty_lines,
+            "FitX_Games",
+            "s-empty",
+            now - 5_000,
+            now - 10_000,
+            now,
+            window_ms
+        )
+        .is_none());
+
+        let active_lines = vec![
+            r#"{"type":"session","id":"s-real","cwd":"F:\\WorkSpace\\DSH_test","createdAt":1798428000000}"#.to_string(),
+            format!(
+                r#"{{"type":"assistant/attempt","time":{},"data":{{"model":"deepseek-flash","stream":[{{"type":"chunk","time":{}}},{{"type":"chunk","time":{},"chunk":{{"type":"usage","usage":{{"inputTokens":1000,"outputTokens":500}}}}}}]}}}}"#,
+                now - 5_000,
+                now - 10_000,
+                now - 5_000
+            ),
+            format!(r#"{{"type":"turn/end","time":{}}}"#, now - 4_900),
+            format!(r#"{{"type":"model/selection","time":{}}}"#, now - 1_000),
+        ];
+        let inp = parse_dsh_live_lines(
+            Some(&active_lines[0]),
+            &active_lines,
+            "DSH_test",
+            "s-real",
+            now - 1_000,
+            now - 100_000,
+            now,
+            window_ms,
+        )
+        .expect("real dsh session");
+        assert!(inp.turn_ended);
+        assert_eq!(inp.last_activity_ms, now - 4_900); // 忽略 model/selection 时间
+        assert_eq!(inp.tokens_per_second, Some(100.0)); // usageFromStream 生效
+
+        // 进程未运行时，已 turn_ended 的 dsh 会话立即清除
+        let mut list = vec![inp];
+        let empty_procs = HashSet::new();
+        filter_exited_provider_sessions(&mut list, &empty_procs, now);
+        assert!(list.is_empty());
     }
 }

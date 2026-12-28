@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
@@ -74,6 +74,73 @@ struct UpdaterConfigFile {
 pub struct UpdaterSettings {
     pub feed_url: Option<String>,
     pub auto_check: bool,
+}
+
+/// 持久化更新器状态（~/.cache/codeburn/updater-state.json）：
+/// - last_check_at_ms: 上次成功检查更新的墙钟时间戳（用于休眠唤醒补检判断）
+/// - last_notified_version: 已弹过系统托盘气泡的版本（杜绝每 6 小时重复打扰）
+/// - skipped_version: 用户主动跳过的版本（后台静默跳过，手动点“检查软件更新”仍可正常发现）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterState {
+    #[serde(default)]
+    pub last_check_at_ms: i64,
+    #[serde(default)]
+    pub last_notified_version: Option<String>,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+}
+
+fn updater_state_path() -> PathBuf {
+    home_dir().join(".cache").join("codeburn").join("updater-state.json")
+}
+
+pub fn load_updater_state() -> UpdaterState {
+    let path = updater_state_path();
+    fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<UpdaterState>(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_updater_state(state: &UpdaterState) {
+    let path = updater_state_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(state) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, &bytes).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+pub fn is_version_skipped(state: &UpdaterState, version: &str) -> bool {
+    state
+        .skipped_version
+        .as_deref()
+        .is_some_and(|s| compare_semver(s, version) == Ordering::Equal)
+}
+
+pub fn should_notify_version(state: &UpdaterState, version: &str) -> bool {
+    !state
+        .last_notified_version
+        .as_deref()
+        .is_some_and(|s| compare_semver(s, version) == Ordering::Equal)
+}
+
+/// 后台自动检查更新的常规退避间隔（秒）：
+/// - 正常/成功后：6 小时常规轮询
+/// - 启动或瞬时断网失败：1 分钟 -> 5 分钟 -> 15 分钟有限退避重试，第 4 次起回归 6 小时周期
+pub fn next_auto_update_delay_secs(consecutive_failures: u32) -> u64 {
+    match consecutive_failures {
+        0 => 6 * 3600,
+        1 => 60,
+        2 => 5 * 60,
+        3 => 15 * 60,
+        _ => 6 * 3600,
+    }
 }
 
 /// 解析更新源配置：环境变量 > ~/.config/codeburn/updater.json > 编译期默认配置
@@ -458,6 +525,14 @@ pub fn download_and_verify_installer<F>(
 where
     F: FnMut(u8),
 {
+    let parsed_dl = parse_allowed_url(url)?;
+    let expected_norm = expected_sha256.trim().to_ascii_lowercase();
+    let is_loopback = parsed_dl.host.eq_ignore_ascii_case("localhost") || parsed_dl.host == "127.0.0.1";
+    let valid_sha_hex = expected_norm.len() == 64 && expected_norm.chars().all(|c| c.is_ascii_hexdigit());
+    if !is_loopback && !valid_sha_hex {
+        return Err("版本清单缺少有效 SHA-256 校验值，已拒绝下载".into());
+    }
+
     let (_sess, _conn, req, header_len) = open_http_request(url)?;
     let total = if header_len > 0 { header_len } else { expected_size };
     if total > MAX_INSTALLER_BYTES {
@@ -534,7 +609,6 @@ where
     }
 
     let actual_sha = hasher.finalize_hex();
-    let expected_norm = expected_sha256.trim().to_ascii_lowercase();
     if !expected_norm.is_empty() && actual_sha != expected_norm {
         let _ = fs::remove_file(&part_path);
         return Err("SHA-256 校验失败，已自动删除损坏的安装包".into());
@@ -853,5 +927,39 @@ mod tests {
         assert!(bad.is_err());
 
         let _ = srv.join();
+    }
+
+    #[test]
+    fn updater_state_deduplicates_notifications_and_skips_versions() {
+        let mut st = UpdaterState::default();
+        assert!(should_notify_version(&st, "1.1.0"));
+        assert!(!is_version_skipped(&st, "1.1.0"));
+
+        st.last_notified_version = Some("v1.1.0".into());
+        assert!(!should_notify_version(&st, "1.1.0"));
+        assert!(should_notify_version(&st, "1.1.1"));
+
+        st.skipped_version = Some("1.1.0".into());
+        assert!(is_version_skipped(&st, "v1.1.0"));
+        assert!(!is_version_skipped(&st, "1.1.1"));
+    }
+
+    #[test]
+    fn updater_retry_backoff_and_remote_sha256_enforcement() {
+        assert_eq!(next_auto_update_delay_secs(0), 6 * 3600);
+        assert_eq!(next_auto_update_delay_secs(1), 60);
+        assert_eq!(next_auto_update_delay_secs(2), 300);
+        assert_eq!(next_auto_update_delay_secs(3), 900);
+        assert_eq!(next_auto_update_delay_secs(4), 6 * 3600);
+
+        // 远端 HTTPS 下载缺少有效 64 位 SHA-256 必须直接拒绝
+        let err = download_and_verify_installer(
+            "1.2.0",
+            "https://github.com/hcb1135/codeburn-live/releases/download/v1.2.0/CodeBurn-Setup-1.2.0.exe",
+            "",
+            1024,
+            |_| {},
+        );
+        assert!(err.is_err());
     }
 }

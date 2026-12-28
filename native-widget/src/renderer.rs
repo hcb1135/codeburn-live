@@ -47,10 +47,10 @@ use crate::aura::{
 };
 use crate::icons::IconAtlas;
 use crate::types::{
-    format_calls_compact, format_cost, format_idle, format_int_commas, format_provider_name,
-    format_tokens, format_tps, LiveSession, OpenDropdown, OverviewSnapshot, Period, SortMetric,
-    TopModel, UpdateStatus, APP_VERSION, CADENCE_CHOICES, PANEL_H, PANEL_RADIUS, PANEL_W, PILL_H,
-    PILL_RADIUS, PILL_W,
+    eval_live_session_rate, format_calls_compact, format_cost, format_idle, format_int_commas,
+    format_provider_name, format_tokens, format_tps, LiveSession, OpenDropdown, OverviewSnapshot,
+    Period, SortMetric, TopModel, UpdateStatus, APP_VERSION, CADENCE_CHOICES, PANEL_H,
+    PANEL_RADIUS, PANEL_W, PILL_H, PILL_RADIUS, PILL_W,
 };
 use crate::win_util::to_wide;
 
@@ -479,7 +479,7 @@ impl NativeRenderer {
         let has_glow = input.aura.profile.intensity > 0.005
             || !input.aura.sparks.is_empty()
             || !input.aura.crack_trees.is_empty()
-            || input.effective_tps >= 1.0;
+            || input.effective_tps >= 0.5;
 
         // =====================================================================
         // Pass A: 通透暗色玻璃界面 + 图标 + DirectWrite 排版 + 轻柔底衬
@@ -539,7 +539,7 @@ impl NativeRenderer {
 
             // 4. 克制的玻璃外收边：有流光活跃时大幅压低静边亮度，杜绝“硬框套金属管”双层硬线伪影
             let [pr, pg, pb] = input.aura.profile.primary_rgb;
-            let border_col = if input.effective_tps >= 1.0 {
+            let border_col = if input.effective_tps >= 0.5 {
                 rgba(pr, pg, pb, 0.16)
             } else {
                 rgba(148, 210, 255, 0.24)
@@ -662,7 +662,7 @@ impl NativeRenderer {
         let cx = card.x + card.w * 0.5;
         // 平衡的垂直节奏：能量球 y=22, 图标舞台 y=52, 三组指标 y=77/107/137（上下呼吸感对称）
         let orb_cy = card.y + 22.0;
-        let is_active = input.generating_count > 0 || input.effective_tps > 0.4;
+        let is_active = input.generating_count > 0 || input.effective_tps >= 0.5;
         let is_lightning = input.effective_tps >= LIGHTNING_THRESHOLD_TPS;
 
         unsafe {
@@ -925,14 +925,14 @@ impl NativeRenderer {
             );
 
             let row3_y = card.y + 137.0;
-            if input.effective_tps >= 1.0 {
+            if input.effective_tps >= 0.5 {
                 let speed_brush = if is_lightning {
                     solid(rt, 254, 240, 138, op)?
                 } else {
                     solid(rt, pr.max(125), pg.max(200), pb.max(245), op)?
                 };
                 let speed_sub_brush = solid(rt, 186, 230, 253, 0.88 * op)?;
-                let spd_s = format!("{}", input.effective_tps.round() as u64);
+                let spd_s = format_tps(input.effective_tps);
                 draw_text(
                     rt,
                     &spd_s,
@@ -1097,8 +1097,8 @@ impl NativeRenderer {
                 &live_fg,
             );
 
-            // 右侧 "⚡ XX tok/s" 实时速率徽章（实测宽度 + LEADING 左对齐，左右对称零空洞！）
-            if input.effective_tps >= 1.0 {
+            // 右侧 "⚡ XX tok/s" 实时速率徽章（严格避让左侧版本号胶囊，避免窄空间重叠）
+            if input.effective_tps >= 0.5 {
                 let is_l = input.effective_tps >= LIGHTNING_THRESHOLD_TPS;
                 let [pr, pg, pb] = input.aura.profile.primary_rgb;
                 let sp_txt = if input.is_demo_speed {
@@ -1107,37 +1107,40 @@ impl NativeRenderer {
                     format!("{} tok/s", format_tps(input.effective_tps))
                 };
                 let sp_tw = self.measure_text_width(&sp_txt, &self.formats.ui_semi_10_lead);
-                let sp_w = (sp_tw + 26.0).clamp(62.0, 130.0);
-                let sp_rect = RectF {
-                    x: live_rect.x - 6.0 - sp_w,
-                    y: y0 + 15.0,
-                    w: sp_w,
-                    h: 19.0,
-                };
-                let sp_bg = if is_l {
-                    solid(rt, 34, 211, 238, 0.24 * op)?
-                } else {
-                    solid(rt, pr, pg, pb, (0.14 + input.aura.profile.intensity * 0.12) * op)?
-                };
-                let sp_bd = if is_l {
-                    solid(rt, 253, 224, 71, 0.80 * op)?
-                } else {
-                    solid(rt, pr, pg, pb, 0.48 * op)?
-                };
-                fill_and_stroke_pill(rt, sp_rect, &sp_bg, &sp_bd);
-                let bolt_b = if is_l {
-                    solid(rt, 254, 240, 138, op)?
-                } else {
-                    solid(rt, 186, 230, 253, op)?
-                };
-                self.draw_lightning_glyph(rt, sp_rect.x + 10.0, sp_rect.y + 9.5, 9.5, &bolt_b, 1.3)?;
-                draw_text(
-                    rt,
-                    &sp_txt,
-                    &self.formats.ui_semi_10_lead,
-                    RectF { x: sp_rect.x + 17.0, y: sp_rect.y, w: sp_tw + 4.0, h: sp_rect.h },
-                    &text_primary,
-                );
+                let max_sp_w = (live_rect.x - 6.0 - (ver_rect.x + ver_rect.w + 8.0)).max(0.0);
+                let sp_w = (sp_tw + 26.0).clamp(58.0, 130.0).min(max_sp_w);
+                if sp_w >= 48.0 {
+                    let sp_rect = RectF {
+                        x: live_rect.x - 6.0 - sp_w,
+                        y: y0 + 15.0,
+                        w: sp_w,
+                        h: 19.0,
+                    };
+                    let sp_bg = if is_l {
+                        solid(rt, 34, 211, 238, 0.24 * op)?
+                    } else {
+                        solid(rt, pr, pg, pb, (0.14 + input.aura.profile.intensity * 0.12) * op)?
+                    };
+                    let sp_bd = if is_l {
+                        solid(rt, 253, 224, 71, 0.80 * op)?
+                    } else {
+                        solid(rt, pr, pg, pb, 0.48 * op)?
+                    };
+                    fill_and_stroke_pill(rt, sp_rect, &sp_bg, &sp_bd);
+                    let bolt_b = if is_l {
+                        solid(rt, 254, 240, 138, op)?
+                    } else {
+                        solid(rt, 186, 230, 253, op)?
+                    };
+                    self.draw_lightning_glyph(rt, sp_rect.x + 10.0, sp_rect.y + 9.5, 9.5, &bolt_b, 1.3)?;
+                    draw_text(
+                        rt,
+                        &sp_txt,
+                        &self.formats.ui_semi_10_lead,
+                        RectF { x: sp_rect.x + 17.0, y: sp_rect.y, w: (sp_rect.w - 20.0).max(20.0), h: sp_rect.h },
+                        &text_primary,
+                    );
+                }
             }
 
             rt.DrawLine(
@@ -1359,21 +1362,16 @@ impl NativeRenderer {
                     if cy + card_h_item < area.y || cy > area.y + area.h {
                         continue;
                     }
-                    let idle = if sess.last_activity_ms > 0 {
-                        ((input.now_ms - sess.last_activity_ms).max(0) as u64 + 500) / 1000
-                    } else {
-                        sess.idle_seconds
-                    };
-                    let is_gen = idle <= 8;
+                    let (idle, is_gen, card_tps) = eval_live_session_rate(sess, input.now_ms);
                     let cr = RectF { x: body_x, y: cy, w: card_item_w, h: card_h_item };
                     let rr = D2D1_ROUNDED_RECT { rect: cr.to_d2d(), radiusX: 12.0, radiusY: 12.0 };
                     rt.FillRoundedRectangle(&rr, if is_gen { &gen_bg } else { &surface_brush });
                     rt.DrawRoundedRectangle(&rr, if is_gen { &gen_bd } else { &divider_brush }, 1.0, None);
 
-                    // 右上状态标签（实测宽度）
+                    // 右上状态标签（与顶栏共用同一衰减口径，避免单卡与总速数值或状态打架）
                     let tag_text = if is_gen {
-                        if let Some(tps) = sess.tokens_per_second.filter(|&v| v >= 1.0) {
-                            format!("● 生成中 · {} t/s", tps.round() as u64)
+                        if card_tps >= 0.5 {
+                            format!("● 生成中 · {} t/s", format_tps(card_tps))
                         } else {
                             format!("● 生成中 · {}", format_idle(idle))
                         }

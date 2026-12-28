@@ -2,9 +2,11 @@
 /// inside a short liveness window, with the context each one is holding. Feeds
 /// the optional `liveSessions` block of the menubar payload; the app renders
 /// only what it finds here.
+import { execFile } from 'node:child_process'
 import { open, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
+import { promisify } from 'node:util'
 import { getClaudeConfigDirs, getDesktopSessionsDirs, claudeConfigSourceId, claudeDesktopSourceId } from './providers/claude.js'
 import { getCachedAntigravityModel } from './providers/antigravity.js'
 import { collectLiveDshInputs } from './providers/dsh.js'
@@ -28,18 +30,34 @@ function clampLiveTps(tokens: number, durationMs: number): number | undefined {
 }
 
 // Antigravity 流式生成中（step_type=15, status=2）的实时字节增量采样表：
-// 实测 protobuf step_payload 含思考+正文+元数据包装，约 6.8 bytes/token。
-const AGY_STREAM_BYTES_PER_TOKEN = 6.8
-const antigravityStreamSamples = new Map<string, {
-  stepIdx: number
-  payloadBytes: number
-  sampledAtMs: number
-  smoothedTps: number
-}>()
+// 实测增量 protobuf step_payload 约 3.5~4.2 bytes/token，含约 450B 固定包头。
+const AGY_STREAM_BYTES_PER_TOKEN = 4.0
+const AGY_STREAM_HEADER_OVERHEAD_BYTES = 450
+const AGY_STREAM_MIN_DT_MS = 250
+const AGY_STREAM_STALL_EXPIRY_MS = 6_000
+const EXITED_PROCESS_GRACE_MS = 5_000
+const execFileAsync = promisify(execFile)
 
-/// 从步骤 metadata protobuf 的 field 1（Timestamp submessage 或 ISO 字符串）提取开始时间戳。
-function readStepStartMsFromMetadata(raw: Uint8Array | string | null | undefined): number {
-  if (!raw) return 0
+export type AgyStreamSample = {
+  stepIdx: number
+  anchorBytes: number
+  anchorAtMs: number
+  lastProgressAtMs: number
+  smoothedTps: number
+}
+
+const antigravityStreamSamples = new Map<string, AgyStreamSample>()
+
+type AgyStepMetaInfo = {
+  startMs: number
+  endMs: number
+  outputTokens: number
+}
+
+/// 从步骤 metadata protobuf 提取 #1 开始时间、#7/#8 结束时间与 #9.#3 输出总 token。
+function parseAntigravityStepMetadata(raw: Uint8Array | string | null | undefined): AgyStepMetaInfo {
+  const info: AgyStepMetaInfo = { startMs: 0, endMs: 0, outputTokens: 0 }
+  if (!raw) return info
   const buf = typeof raw === 'string' ? new TextEncoder().encode(raw) : raw
   let offset = 0
   const readVarint = (b: Uint8Array, pos: number): { val: bigint; next: number } | null => {
@@ -55,6 +73,69 @@ function readStepStartMsFromMetadata(raw: Uint8Array | string | null | undefined
     }
     return null
   }
+  const decodeTsSlice = (slice: Uint8Array): number => {
+    const asText = new TextDecoder('utf-8', { fatal: false }).decode(slice)
+    const parsed = Date.parse(asText)
+    if (!Number.isNaN(parsed) && parsed > 0) return parsed
+    let subOff = 0
+    let secs: bigint | undefined
+    let nanos = 0n
+    while (subOff < slice.length) {
+      const st = readVarint(slice, subOff)
+      if (!st) break
+      subOff = st.next
+      const fn = Number(st.val >> 3n)
+      const wt = Number(st.val & 7n)
+      if (wt === 0) {
+        const sv = readVarint(slice, subOff)
+        if (!sv) break
+        subOff = sv.next
+        if (fn === 1) secs = sv.val
+        else if (fn === 2) nanos = sv.val
+      } else if (wt === 2) {
+        const sl = readVarint(slice, subOff)
+        if (!sl) break
+        subOff = sl.next + Number(sl.val)
+      } else if (wt === 1) subOff += 8
+      else if (wt === 5) subOff += 4
+      else break
+    }
+    if (secs !== undefined) {
+      const ms = Number(secs) * 1000 + Math.floor(Number(nanos) / 1e6)
+      if (Number.isSafeInteger(ms) && ms > 0) return ms
+    }
+    return 0
+  }
+  const decodeUsageOutput = (slice: Uint8Array): number => {
+    let subOff = 0
+    let totalOut: number | undefined
+    let thinkingOut = 0
+    let respOut = 0
+    while (subOff < slice.length) {
+      const st = readVarint(slice, subOff)
+      if (!st) break
+      subOff = st.next
+      const fn = Number(st.val >> 3n)
+      const wt = Number(st.val & 7n)
+      if (wt === 0) {
+        const sv = readVarint(slice, subOff)
+        if (!sv) break
+        subOff = sv.next
+        const n = Number(sv.val)
+        if (fn === 3) totalOut = n
+        else if (fn === 9) thinkingOut = n
+        else if (fn === 10) respOut = n
+      } else if (wt === 2) {
+        const sl = readVarint(slice, subOff)
+        if (!sl) break
+        subOff = sl.next + Number(sl.val)
+      } else if (wt === 1) subOff += 8
+      else if (wt === 5) subOff += 4
+      else break
+    }
+    return totalOut ?? (thinkingOut + respOut)
+  }
+
   while (offset < buf.length) {
     const tag = readVarint(buf, offset)
     if (!tag) break
@@ -65,10 +146,10 @@ function readStepStartMsFromMetadata(raw: Uint8Array | string | null | undefined
       const v = readVarint(buf, offset)
       if (!v) break
       offset = v.next
-      if (fieldNum === 1) {
-        const n = Number(v.val)
-        return n < 1e12 ? n * 1000 : n
-      }
+      const n = Number(v.val)
+      const ms = n < 1e12 ? n * 1000 : n
+      if (fieldNum === 1 && info.startMs === 0) info.startMs = ms
+      else if ((fieldNum === 7 || fieldNum === 8) && info.endMs === 0) info.endMs = ms
     } else if (wireType === 2) {
       const lenV = readVarint(buf, offset)
       if (!lenV) break
@@ -77,47 +158,73 @@ function readStepStartMsFromMetadata(raw: Uint8Array | string | null | undefined
       if (offset + len > buf.length) break
       const slice = buf.subarray(offset, offset + len)
       offset += len
-      if (fieldNum === 1) {
-        const asText = new TextDecoder('utf-8', { fatal: false }).decode(slice)
-        const parsed = Date.parse(asText)
-        if (!Number.isNaN(parsed) && parsed > 0) return parsed
-        // Timestamp submessage: field 1 = seconds, field 2 = nanos
-        let subOff = 0
-        let secs: bigint | undefined
-        let nanos = 0n
-        while (subOff < slice.length) {
-          const st = readVarint(slice, subOff)
-          if (!st) break
-          subOff = st.next
-          const fn = Number(st.val >> 3n)
-          const wt = Number(st.val & 7n)
-          if (wt === 0) {
-            const sv = readVarint(slice, subOff)
-            if (!sv) break
-            subOff = sv.next
-            if (fn === 1) secs = sv.val
-            else if (fn === 2) nanos = sv.val
-          } else if (wt === 2) {
-            const sl = readVarint(slice, subOff)
-            if (!sl) break
-            subOff = sl.next + Number(sl.val)
-          } else if (wt === 1) subOff += 8
-          else if (wt === 5) subOff += 4
-          else break
-        }
-        if (secs !== undefined) {
-          const ms = Number(secs) * 1000 + Math.floor(Number(nanos) / 1e6)
-          if (Number.isSafeInteger(ms) && ms > 0) return ms
-        }
-      }
+      if (fieldNum === 1 && info.startMs === 0) info.startMs = decodeTsSlice(slice)
+      else if ((fieldNum === 7 || fieldNum === 8) && info.endMs === 0) info.endMs = decodeTsSlice(slice)
+      else if (fieldNum === 9 && info.outputTokens === 0) info.outputTokens = decodeUsageOutput(slice)
     } else if (wireType === 1) offset += 8
     else if (wireType === 5) offset += 4
     else break
   }
-  return 0
+  return info
 }
 
-function measureAntigravityStreamingTps(dbPath: string, key: string, nowMs: number): number | undefined {
+/// 纯函数推进流式字节增量采样，防止短轮询吞字节、空轮询推高尖峰与停滞永不过期。
+export function advanceAntigravityStreamSample(
+  prev: AgyStreamSample | undefined,
+  stepIdx: number,
+  plen: number,
+  startMs: number,
+  nowMs: number,
+): { tps: number | undefined; sample: AgyStreamSample; activeMs: number } {
+  if (prev && prev.stepIdx === stepIdx) {
+    const deltaBytes = plen - prev.anchorBytes
+    const dtMs = nowMs - prev.anchorAtMs
+    if (deltaBytes > 0 && dtMs >= AGY_STREAM_MIN_DT_MS) {
+      const instant = clampLiveTps(deltaBytes / AGY_STREAM_BYTES_PER_TOKEN, dtMs)
+      const nextSmooth = instant !== undefined
+        ? (prev.smoothedTps > 0 ? Math.round((prev.smoothedTps * 0.35 + instant * 0.65) * 10) / 10 : instant)
+        : prev.smoothedTps
+      const sample: AgyStreamSample = {
+        stepIdx,
+        anchorBytes: plen,
+        anchorAtMs: nowMs,
+        lastProgressAtMs: nowMs,
+        smoothedTps: nextSmooth,
+      }
+      return { tps: nextSmooth > 0 ? nextSmooth : undefined, sample, activeMs: nowMs }
+    }
+    if (deltaBytes > 0) {
+      const sample: AgyStreamSample = { ...prev, lastProgressAtMs: nowMs }
+      const fallback = prev.smoothedTps > 0
+        ? prev.smoothedTps
+        : (plen > AGY_STREAM_HEADER_OVERHEAD_BYTES && startMs > 0 && nowMs > startMs
+          ? clampLiveTps((plen - AGY_STREAM_HEADER_OVERHEAD_BYTES) / AGY_STREAM_BYTES_PER_TOKEN, nowMs - startMs)
+          : undefined)
+      return { tps: fallback, sample, activeMs: nowMs }
+    }
+    const stallMs = nowMs - prev.lastProgressAtMs
+    const tps = prev.smoothedTps > 0 && stallMs <= AGY_STREAM_STALL_EXPIRY_MS ? prev.smoothedTps : undefined
+    return { tps, sample: prev, activeMs: prev.lastProgressAtMs }
+  }
+
+  const initialTps = plen > AGY_STREAM_HEADER_OVERHEAD_BYTES + 64 && startMs > 0 && nowMs > startMs
+    ? clampLiveTps((plen - AGY_STREAM_HEADER_OVERHEAD_BYTES) / AGY_STREAM_BYTES_PER_TOKEN, nowMs - startMs)
+    : undefined
+  const sample: AgyStreamSample = {
+    stepIdx,
+    anchorBytes: plen,
+    anchorAtMs: nowMs,
+    lastProgressAtMs: nowMs,
+    smoothedTps: initialTps ?? 0,
+  }
+  return { tps: initialTps, sample, activeMs: nowMs }
+}
+
+type AgySqliteProbe =
+  | { kind: 'streaming'; tps: number | undefined; activeMs: number }
+  | { kind: 'completed'; endMs: number; tps: number | undefined }
+
+function inspectAntigravitySqliteStep(dbPath: string, key: string, nowMs: number): AgySqliteProbe | undefined {
   if (!isSqliteAvailable()) return undefined
   let db: ReturnType<typeof openDatabase> | null = null
   try {
@@ -126,50 +233,33 @@ function measureAntigravityStreamingTps(dbPath: string, key: string, nowMs: numb
       'SELECT idx, status, length(step_payload) AS plen, metadata FROM steps WHERE step_type = 15 ORDER BY idx DESC LIMIT 1',
     )
     const latest = rows[0]
-    if (!latest || latest.status !== 2) {
+    if (!latest) {
       antigravityStreamSamples.delete(key)
       return undefined
     }
-    const plen = Number(latest.plen) || 0
-    const prev = antigravityStreamSamples.get(key)
-    let tps: number | undefined
-
-    if (prev && prev.stepIdx === latest.idx) {
-      const dtMs = nowMs - prev.sampledAtMs
-      const deltaBytes = plen - prev.payloadBytes
-      if (deltaBytes > 0 && dtMs >= 250) {
-        const instant = clampLiveTps(deltaBytes / AGY_STREAM_BYTES_PER_TOKEN, dtMs)
-        if (instant !== undefined) {
-          tps = prev.smoothedTps > 0
-            ? Math.round((prev.smoothedTps * 0.35 + instant * 0.65) * 10) / 10
-            : instant
-        }
-      } else if (prev.smoothedTps > 0 && dtMs <= 6000) {
-        // 短间隔内尚未刷出新字节时短暂延续平滑值，避免瞬断
-        tps = prev.smoothedTps
+    const meta = parseAntigravityStepMetadata(latest.metadata)
+    if (latest.status === 2) {
+      const plen = Number(latest.plen) || 0
+      const { tps, sample, activeMs } = advanceAntigravityStreamSample(
+        antigravityStreamSamples.get(key),
+        latest.idx,
+        plen,
+        meta.startMs,
+        nowMs,
+      )
+      antigravityStreamSamples.set(key, sample)
+      for (const [k, v] of antigravityStreamSamples) {
+        if (nowMs - v.lastProgressAtMs > 60_000) antigravityStreamSamples.delete(k)
       }
+      return { kind: 'streaming', tps, activeMs }
     }
 
-    if (tps === undefined && plen > 64) {
-      const startMs = readStepStartMsFromMetadata(latest.metadata)
-      if (startMs > 0 && nowMs > startMs) {
-        tps = clampLiveTps(plen / AGY_STREAM_BYTES_PER_TOKEN, nowMs - startMs)
-      }
-    }
-
-    if (plen > 0 || prev) {
-      antigravityStreamSamples.set(key, {
-        stepIdx: latest.idx,
-        payloadBytes: plen,
-        sampledAtMs: nowMs,
-        smoothedTps: tps ?? prev?.smoothedTps ?? 0,
-      })
-    }
-    // 清理过期流式追踪条目
-    for (const [k, v] of antigravityStreamSamples) {
-      if (nowMs - v.sampledAtMs > 60_000) antigravityStreamSamples.delete(k)
-    }
-    return tps
+    antigravityStreamSamples.delete(key)
+    const genWinMs = LIVE_GENERATING_WINDOW_SECONDS * 1000
+    const tps = meta.outputTokens > 0 && meta.startMs > 0 && meta.endMs > meta.startMs && (nowMs - meta.endMs) <= genWinMs
+      ? clampLiveTps(meta.outputTokens, meta.endMs - meta.startMs)
+      : undefined
+    return { kind: 'completed', endMs: meta.endMs, tps }
   } catch {
     return undefined
   } finally {
@@ -240,6 +330,8 @@ export type LiveSessionInput = {
   subagentModels?: string[]
   /// 该会话最近一步或正在流式输出中的生成速度（tok/s，含输出与思考 token）。
   tokensPerSecond?: number
+  /// 该会话最新实质事件是否已明确进入结束态（如 DSH turn/end、Codex task_complete）。
+  turnEnded?: boolean
 }
 
 /// Pure core: liveness and parent/sub-agent folding, newest first.
@@ -367,7 +459,6 @@ export async function scanTranscript(filePath: string): Promise<ScannedFile> {
   let latestAssistantEndMs = 0
   let latestAssistantStartMs = 0
   let latestAssistantMsgId: string | null = null
-  let prevEntryMs = 0
   // Backwards: the newest turn wins for every field, so the first hit going up
   // is the answer and there is no reason to parse the rest of the tail.
   for (let index = lines.length - 1; index >= 0; index -= 1) {
@@ -392,13 +483,14 @@ export async function scanTranscript(filePath: string): Promise<ScannedFile> {
     }
     const assistant = assistantMessage(entry)
     if (!needsUsage) {
-      // 继续回溯找同一条 assistant 消息或紧邻上一条事件的时间戳以估算单步耗时
+      // 同 message.id 的分片共享累计 output_tokens，必须跳过同一条消息的早期分片，回溯到消息开始前的上一事件
       if (latestAssistantOut > 0 && latestAssistantStartMs === 0 && Number.isFinite(entryMs)) {
         const msgId = (assistant as { id?: string } | null)?.id ?? null
         if (assistant && latestAssistantMsgId && msgId === latestAssistantMsgId) {
-          prevEntryMs = entryMs
-        } else {
-          latestAssistantStartMs = prevEntryMs > 0 && prevEntryMs < latestAssistantEndMs ? prevEntryMs : entryMs
+          continue
+        }
+        if (entryMs < latestAssistantEndMs) {
+          latestAssistantStartMs = entryMs
         }
       }
       continue
@@ -536,6 +628,7 @@ export async function collectLiveSessionInputs(
 
   // Claude writes the PARENT session id into every sidechain line, so the scan's
   // session id is the parent to attach to.
+  const subTpsByParent = new Map<string, number>()
   for (const sidechain of pendingSidechains) {
     let parent = inputs.get(sidechain.sessionId)
     if (!parent) {
@@ -549,12 +642,17 @@ export async function collectLiveSessionInputs(
       parent.subagentModels = parent.subagentModels ?? []
       parent.subagentModels.push(sidechain.model)
     }
-    // 正在生成中的子智能体速度叠加到父会话总速度中
+    // 累加所有正在生成中的子智能体速度（避免父会话空闲时多子智能体互相覆盖）
     if (sidechain.tokensPerSecond && nowMs - sidechain.mtimeMs <= LIVE_GENERATING_WINDOW_SECONDS * 1000) {
-      const parentActive = nowMs - parent.lastActivityMs <= LIVE_GENERATING_WINDOW_SECONDS * 1000
-      const base = parentActive ? (parent.tokensPerSecond ?? 0) : 0
-      parent.tokensPerSecond = Math.round((base + sidechain.tokensPerSecond) * 10) / 10
+      subTpsByParent.set(parent.id, (subTpsByParent.get(parent.id) ?? 0) + sidechain.tokensPerSecond)
     }
+  }
+  for (const [parentId, subSum] of subTpsByParent) {
+    const parent = inputs.get(parentId)
+    if (!parent) continue
+    const parentActive = nowMs - parent.lastActivityMs <= LIVE_GENERATING_WINDOW_SECONDS * 1000
+    const base = parentActive ? (parent.tokensPerSecond ?? 0) : 0
+    parent.tokensPerSecond = Math.round((base + subSum) * 10) / 10
   }
 
   const [kimiInputs, dshInputs, antigravityInputs, codexInputs, zcodeInputs] = await Promise.all([
@@ -571,8 +669,15 @@ export async function collectLiveSessionInputs(
 /// last asked for, the context Kimi itself measured after the last turn, and
 /// the window it asked for. Tail-only, like the Claude scanner: a running wire
 /// file reaches tens of MB and only the end matters.
-async function kimicodeTail(wirePath: string): Promise<{ model: string | null; contextTokens: number | null; contextWindow: number | null }> {
-  const out = { model: null as string | null, contextTokens: null as number | null, contextWindow: null as number | null }
+async function kimicodeTail(
+  wirePath: string,
+  nowMs: number,
+): Promise<{ model: string | null; contextTokens: number | null; contextWindow: number | null; tokensPerSecond?: number }> {
+  const out: { model: string | null; contextTokens: number | null; contextWindow: number | null; tokensPerSecond?: number } = {
+    model: null,
+    contextTokens: null,
+    contextWindow: null,
+  }
   let text = ''
   try {
     text = await readTail(wirePath, TAIL_BYTES)
@@ -580,22 +685,44 @@ async function kimicodeTail(wirePath: string): Promise<{ model: string | null; c
     return out
   }
   const lines = text.split('\n')
+  let latestOut = 0
+  let latestOutMs = 0
+  let reqStartMs = 0
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const line = lines[index]
     if (!line || !line.trim()) continue
-    let record: { type?: unknown; model?: unknown; maxTokens?: unknown; tokens?: unknown }
+    let record: { type?: unknown; model?: unknown; maxTokens?: unknown; tokens?: unknown; time?: unknown; usage?: { output?: unknown; output_tokens?: unknown } }
     try {
       record = JSON.parse(line) as typeof record
     } catch {
       continue
     }
-    if (record.type === 'llm.request' && out.model === null) {
-      if (typeof record.model === 'string' && record.model) out.model = record.model
-      if (typeof record.maxTokens === 'number' && record.maxTokens > 0) out.contextWindow = record.maxTokens
+    const rawTime = typeof record.time === 'number' && Number.isFinite(record.time) && record.time > 0
+      ? (record.time < 1e12 ? record.time * 1000 : record.time)
+      : 0
+    if (record.type === 'llm.request') {
+      if (out.model === null) {
+        if (typeof record.model === 'string' && record.model) out.model = record.model
+        if (typeof record.maxTokens === 'number' && record.maxTokens > 0) out.contextWindow = record.maxTokens
+      }
+      if (latestOut > 0 && reqStartMs === 0 && rawTime > 0 && rawTime < latestOutMs) {
+        reqStartMs = rawTime
+      }
+    } else if (record.type === 'usage.record' && latestOut === 0) {
+      const o = typeof record.usage?.output === 'number'
+        ? record.usage.output
+        : (typeof record.usage?.output_tokens === 'number' ? record.usage.output_tokens : 0)
+      if (o > 0 && rawTime > 0) {
+        latestOut = o
+        latestOutMs = rawTime
+      }
     } else if (record.type === 'token_counting.measured' && out.contextTokens === null) {
       if (typeof record.tokens === 'number' && record.tokens >= 0) out.contextTokens = record.tokens
     }
-    if (out.model !== null && out.contextTokens !== null) break
+    if (out.model !== null && out.contextTokens !== null && reqStartMs > 0) break
+  }
+  if (latestOut > 0 && reqStartMs > 0 && latestOutMs > reqStartMs && (nowMs - latestOutMs) <= LIVE_GENERATING_WINDOW_SECONDS * 1000) {
+    out.tokensPerSecond = clampLiveTps(latestOut, latestOutMs - reqStartMs)
   }
   // A measurement without a window (or the reverse) draws nothing; the app
   // needs both to size the ring.
@@ -651,7 +778,7 @@ export async function collectKimicodeInputs(
     const birthtimeMs = state.createdAtMs
       ? 0
       : (await stat(join(sessionDir, 'state.json')).catch(() => null))?.birthtimeMs ?? 0
-    const tail = await kimicodeTail(join(sessionDir, 'agents', 'main', 'wire.jsonl'))
+    const tail = await kimicodeTail(join(sessionDir, 'agents', 'main', 'wire.jsonl'), nowMs)
     inputs.push({
       id: basename(sessionDir).replace(/^session_/, ''),
       provider: 'kimicode',
@@ -663,6 +790,7 @@ export async function collectKimicodeInputs(
       startedMs: state.createdAtMs || birthtimeMs,
       lastActivityMs: agents.mainMs,
       subagentActivityMs: agents.subagentMs,
+      ...(tail.tokensPerSecond !== undefined ? { tokensPerSecond: tail.tokensPerSecond } : {}),
     })
   }
   return inputs
@@ -692,12 +820,16 @@ async function collectLiveAntigravityInputs(
     const entries = await readdir(convDir, { withFileTypes: true }).catch(() => [])
     await Promise.all(entries.map(async entry => {
       if (!entry.isFile()) return
-      const match = /^(.+?)\.(?:db(?:-wal|-shm)?|pb)$/i.exec(entry.name)
+      // 严格排除 .db-shm：SQLite 只读打开会刷新 -shm mtime 导致自激假“生成中”
+      const match = /^(.+?)\.(db-wal|db|pb)$/i.exec(entry.name)
       if (!match) return
       const cascadeId = match[1]!
+      const ext = match[2]!.toLowerCase()
       const filePath = join(convDir, entry.name)
       const info = await stat(filePath).catch(() => null)
       if (!info?.isFile()) return
+      // 0 字节 .db-wal 是 checkpoint 截断后的空文件，不代表活跃写入
+      if (ext === 'db-wal' && info.size === 0) return
       if (nowMs - info.mtimeMs > windowMs) return
 
       const key = `${v.dirName}:${cascadeId}`
@@ -728,8 +860,9 @@ async function collectLiveAntigravityInputs(
 
     let model: string | null = null
     let contextTokens: number | null = null
-    let tokensPerSecond: number | undefined
-    const lastActivityMs = Math.max(s.mtimeMs, tInfo.mtimeMs)
+    let transcriptTps: number | undefined
+    let lastActivityMs = Math.max(s.mtimeMs, tInfo.mtimeMs)
+    const genWinMs = LIVE_GENERATING_WINDOW_SECONDS * 1000
 
     const tail = await readTail(transcriptPath, TAIL_BYTES).catch(() => '')
     const lines = tail.split('\n')
@@ -743,6 +876,7 @@ async function collectLiveAntigravityInputs(
       } catch {
         continue
       }
+      const recType = typeof rec.type === 'string' ? rec.type : ''
       const createdMs = typeof rec.created_at === 'string' ? Date.parse(rec.created_at) : Number.NaN
       if (model === null && typeof rec.model === 'string' && rec.model) {
         model = rec.model
@@ -753,28 +887,32 @@ async function collectLiveAntigravityInputs(
         const out = typeof rec.output_tokens === 'number' ? rec.output_tokens : 0
         if (inp + cache + out > 0) contextTokens = inp + cache + out
       }
-      // Antigravity 的 PLANNER_RESPONSE.output_tokens 已完整包含思考(thinking)与正文输出；
-      // created_at 为开始生成时间，结束时间取下一条 step 的 created_at 或 transcript.jsonl 落盘 mtimeMs（避免受 .db WAL checkpoint 干扰）。
-      if (tokensPerSecond === undefined && rec.type === 'PLANNER_RESPONSE' && typeof rec.output_tokens === 'number' && rec.output_tokens > 0 && Number.isFinite(createdMs)) {
+      if (transcriptTps === undefined && recType === 'PLANNER_RESPONSE' && typeof rec.output_tokens === 'number' && rec.output_tokens > 0 && Number.isFinite(createdMs)) {
         const endMs = nextStepMs !== null && nextStepMs > createdMs
           ? nextStepMs
           : (tInfo.mtimeMs > createdMs ? tInfo.mtimeMs : 0)
-        if (endMs > createdMs) {
-          tokensPerSecond = clampLiveTps(rec.output_tokens, endMs - createdMs)
+        if (endMs > createdMs && (nowMs - endMs) <= genWinMs) {
+          transcriptTps = clampLiveTps(rec.output_tokens, endMs - createdMs)
         }
       }
-      if (Number.isFinite(createdMs)) {
-        nextStepMs = createdMs
+      // USER_INPUT 往往间隔数分钟，不能作为上一条 PLANNER_RESPONSE 的结束时间戳
+      if (recType !== 'USER_INPUT') {
+        if (Number.isFinite(createdMs)) nextStepMs = createdMs
+      } else {
+        nextStepMs = null
       }
-      if (model !== null && contextTokens !== null && tokensPerSecond !== undefined) break
+      if (model !== null && contextTokens !== null && transcriptTps !== undefined) break
     }
 
-    // 正在流式生成中（最近 15s 有写入）时，读取 SQLite in-flight step_payload 增量实现零延迟实时测速
-    if (nowMs - lastActivityMs <= LIVE_GENERATING_WINDOW_SECONDS * 1000) {
+    let tokensPerSecond = transcriptTps
+    if (nowMs - lastActivityMs <= genWinMs) {
       const dbPath = join(home, '.gemini', s.dirName, 'conversations', `${s.id}.db`)
-      const streamingTps = measureAntigravityStreamingTps(dbPath, `${s.dirName}:${s.id}`, nowMs)
-      if (streamingTps !== undefined) {
-        tokensPerSecond = streamingTps
+      const probe = inspectAntigravitySqliteStep(dbPath, `${s.dirName}:${s.id}`, nowMs)
+      if (probe?.kind === 'streaming') {
+        tokensPerSecond = probe.tps
+        if (probe.activeMs > lastActivityMs) lastActivityMs = probe.activeMs
+      } else if (probe?.kind === 'completed' && probe.endMs > 0) {
+        tokensPerSecond = probe.tps
       }
     }
 
@@ -798,6 +936,113 @@ async function collectLiveAntigravityInputs(
   }))
 
   return inputs
+}
+
+export function parseCodexTail(tail: string): {
+  model: string | null
+  contextTokens: number | null
+  tailTimestampMs: number
+  latestEndMs: number
+  tokensPerSecond?: number
+  turnEnded: boolean
+} {
+  let model: string | null = null
+  let contextTokens: number | null = null
+  let tailTimestampMs = 0
+  let latestOutTokens = 0
+  let latestOutEndMs = 0
+  let latestOutStartMs = 0
+  let fallbackTcOut = 0
+  let fallbackTcEndMs = 0
+  let fallbackTcStartMs = 0
+  let sawFirstEvent = false
+  let turnEnded = false
+
+  const lines = tail.split('\n')
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]
+    if (!line || !line.trim()) continue
+    let rec: {
+      timestamp?: unknown
+      type?: unknown
+      payload?: {
+        type?: unknown
+        role?: unknown
+        model?: unknown
+        usage?: { total_tokens?: unknown; output_tokens?: unknown }
+        info?: { last_token_usage?: { total_tokens?: unknown; output_tokens?: unknown } } | null
+      }
+    }
+    try {
+      rec = JSON.parse(line) as typeof rec
+    } catch {
+      continue
+    }
+    const parsedTs = typeof rec.timestamp === 'string' ? Date.parse(rec.timestamp) : Number.NaN
+    const recType = typeof rec.type === 'string' ? rec.type : ''
+    const ptype = typeof rec.payload?.type === 'string' ? rec.payload.type : ''
+
+    if (!sawFirstEvent) {
+      sawFirstEvent = true
+      if (recType === 'event_msg' && ptype === 'task_complete') turnEnded = true
+    }
+    if (tailTimestampMs === 0 && Number.isFinite(parsedTs)) {
+      tailTimestampMs = parsedTs
+    }
+    if (model === null && typeof rec.payload?.model === 'string' && rec.payload.model) {
+      model = rec.payload.model
+    }
+    if (contextTokens === null) {
+      const tot = rec.payload?.info?.last_token_usage?.total_tokens ?? rec.payload?.usage?.total_tokens
+      if (typeof tot === 'number') contextTokens = tot
+    }
+
+    const isBoundary = (ts: number, endMs: number): boolean => {
+      if (ts >= endMs - 50) return false
+      if (recType === 'turn_context' || recType === 'token_usage_record') return true
+      if (recType === 'response_item') {
+        if (ptype === 'custom_tool_call_output' || ptype === 'function_call_output') return true
+        if (ptype === 'message' && rec.payload?.role === 'user') return true
+      }
+      if (recType === 'event_msg') {
+        if (
+          ptype === 'task_started'
+          || ptype === 'user_message'
+          || ptype === 'exec_command_end'
+          || ptype === 'mcp_tool_call_end'
+          || ptype === 'patch_apply_end'
+        ) return true
+        if (ptype === 'token_count' && rec.payload?.info) return true
+      }
+      return false
+    }
+
+    // 优先使用精确落盘的 token_usage_record（避免被工具耗时延迟的 token_count 以及 1~2ms 邻行误判）
+    if (latestOutTokens === 0 && recType === 'token_usage_record' && typeof rec.payload?.usage?.output_tokens === 'number' && rec.payload.usage.output_tokens > 0 && Number.isFinite(parsedTs)) {
+      latestOutTokens = rec.payload.usage.output_tokens
+      latestOutEndMs = parsedTs
+    } else if (latestOutTokens > 0 && latestOutStartMs === 0 && Number.isFinite(parsedTs) && isBoundary(parsedTs, latestOutEndMs)) {
+      latestOutStartMs = parsedTs
+    }
+
+    if (latestOutTokens === 0 && fallbackTcOut === 0 && recType === 'event_msg' && ptype === 'token_count' && typeof rec.payload?.info?.last_token_usage?.output_tokens === 'number' && rec.payload.info.last_token_usage.output_tokens > 0 && Number.isFinite(parsedTs)) {
+      fallbackTcOut = rec.payload.info.last_token_usage.output_tokens
+      fallbackTcEndMs = parsedTs
+    } else if (latestOutTokens === 0 && fallbackTcOut > 0 && fallbackTcStartMs === 0 && Number.isFinite(parsedTs) && isBoundary(parsedTs, fallbackTcEndMs)) {
+      fallbackTcStartMs = parsedTs
+    }
+
+    if (tailTimestampMs > 0 && model !== null && contextTokens !== null && (latestOutStartMs > 0 || (latestOutTokens === 0 && fallbackTcStartMs > 0))) break
+  }
+
+  const outTok = latestOutTokens > 0 ? latestOutTokens : fallbackTcOut
+  const endMs = latestOutTokens > 0 ? latestOutEndMs : fallbackTcEndMs
+  const startMs = latestOutTokens > 0 ? latestOutStartMs : fallbackTcStartMs
+  const tokensPerSecond = outTok > 0 && endMs > startMs && startMs > 0
+    ? clampLiveTps(outTok, endMs - startMs)
+    : undefined
+
+  return { model, contextTokens, tailTimestampMs, latestEndMs: endMs, tokensPerSecond, turnEnded }
 }
 
 async function collectLiveCodexInputs(
@@ -835,62 +1080,38 @@ async function collectLiveCodexInputs(
   }))
 
   const inputs: LiveSessionInput[] = []
+  const genWinMs = LIVE_GENERATING_WINDOW_SECONDS * 1000
   await Promise.all(candidateFiles.map(async f => {
-    let model: string | null = null
-    let contextTokens: number | null = null
-    let tailTimestampMs = 0
-    let latestOutTokens = 0
-    let latestOutEndMs = 0
-    let latestOutStartMs = 0
     const tail = await readTail(f.path, TAIL_BYTES).catch(() => '')
-    const lines = tail.split('\n')
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i]
-      if (!line || !line.trim()) continue
-      let rec: { timestamp?: unknown; type?: unknown; payload?: { type?: unknown; model?: unknown; info?: { last_token_usage?: { total_tokens?: unknown; output_tokens?: unknown } } } }
-      try {
-        rec = JSON.parse(line) as typeof rec
-      } catch {
-        continue
-      }
-      const parsedTs = typeof rec.timestamp === 'string' ? Date.parse(rec.timestamp) : Number.NaN
-      if (tailTimestampMs === 0 && Number.isFinite(parsedTs)) {
-        tailTimestampMs = parsedTs
-      }
-      if (model === null && typeof rec.payload?.model === 'string' && rec.payload.model) {
-        model = rec.payload.model
-      }
-      if (contextTokens === null && typeof rec.payload?.info?.last_token_usage?.total_tokens === 'number') {
-        contextTokens = rec.payload.info.last_token_usage.total_tokens
-      }
-      // Codex 的 output_tokens 已包含 reasoning_output_tokens
-      if (latestOutTokens === 0 && rec.payload?.type === 'token_count' && typeof rec.payload?.info?.last_token_usage?.output_tokens === 'number' && rec.payload.info.last_token_usage.output_tokens > 0 && Number.isFinite(parsedTs)) {
-        latestOutTokens = rec.payload.info.last_token_usage.output_tokens
-        latestOutEndMs = parsedTs
-      } else if (latestOutTokens > 0 && latestOutStartMs === 0 && Number.isFinite(parsedTs) && parsedTs < latestOutEndMs) {
-        latestOutStartMs = parsedTs
-      }
-      if (tailTimestampMs > 0 && model !== null && contextTokens !== null && latestOutStartMs > 0) break
-    }
-    const tokensPerSecond = latestOutTokens > 0 && latestOutEndMs > latestOutStartMs && latestOutStartMs > 0
-      ? clampLiveTps(latestOutTokens, latestOutEndMs - latestOutStartMs)
-      : undefined
-
-    const lastActivityMs = Math.max(f.mtimeMs, tailTimestampMs)
+    const parsed = parseCodexTail(tail)
+    const lastActivityMs = Math.max(f.mtimeMs, parsed.tailTimestampMs)
     if (nowMs - lastActivityMs > windowMs) return
+
+    const tokensPerSecond = parsed.tokensPerSecond !== undefined && parsed.latestEndMs > 0 && (nowMs - parsed.latestEndMs) <= genWinMs
+      ? parsed.tokensPerSecond
+      : undefined
 
     let project = 'codex'
     let id = f.name.replace(/\.jsonl$/, '')
     const handle = await open(f.path, 'r').catch(() => null)
     if (handle) {
       try {
-        const buf = Buffer.alloc(4096)
-        const { bytesRead } = await handle.read(buf, 0, 4096, 0)
+        const buf = Buffer.alloc(64 * 1024)
+        const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
         const firstLine = buf.subarray(0, bytesRead).toString('utf-8').split('\n')[0]
         if (firstLine) {
-          const meta = JSON.parse(firstLine) as { payload?: { id?: unknown; cwd?: unknown } }
-          if (typeof meta.payload?.id === 'string' && meta.payload.id) id = meta.payload.id
-          if (typeof meta.payload?.cwd === 'string' && meta.payload.cwd) project = basename(meta.payload.cwd)
+          try {
+            const meta = JSON.parse(firstLine) as { payload?: { id?: unknown; cwd?: unknown } }
+            if (typeof meta.payload?.id === 'string' && meta.payload.id) id = meta.payload.id
+            if (typeof meta.payload?.cwd === 'string' && meta.payload.cwd) project = basename(meta.payload.cwd)
+          } catch {
+            const idMatch = /"id"\s*:\s*"([^"]+)"/.exec(firstLine)
+            const cwdMatch = /"cwd"\s*:\s*"((?:\\.|[^"\\])+)"/.exec(firstLine)
+            if (idMatch?.[1]) id = idMatch[1]
+            if (cwdMatch?.[1]) {
+              try { project = basename(JSON.parse(`"${cwdMatch[1]}"`) as string) } catch { /* ignore */ }
+            }
+          }
         }
       } catch { /* ignore */ } finally {
         await handle.close()
@@ -902,13 +1123,14 @@ async function collectLiveCodexInputs(
       provider: 'codex',
       project,
       branch: null,
-      model,
-      contextTokens,
+      model: parsed.model,
+      contextTokens: parsed.contextTokens,
       contextWindow: null,
       startedMs: f.birthtimeMs,
       lastActivityMs,
       subagentActivityMs: [],
       ...(tokensPerSecond !== undefined ? { tokensPerSecond } : {}),
+      ...(parsed.turnEnded ? { turnEnded: true } : {}),
     })
   }))
 
@@ -925,7 +1147,8 @@ async function collectLiveZcodeInputs(
   const walStat = await stat(`${dbPath}-wal`).catch(() => null)
   const dbStat = await stat(dbPath).catch(() => null)
   if (!dbStat?.isFile()) return []
-  const fileMtimeMs = Math.max(dbStat.mtimeMs, walStat?.mtimeMs ?? 0)
+  const walMtime = walStat && walStat.size > 0 ? walStat.mtimeMs : 0
+  const fileMtimeMs = Math.max(dbStat.mtimeMs, walMtime)
   if (fileMtimeMs < cutoffMs) return []
 
   let db: ReturnType<typeof openDatabase> | null = null
@@ -951,17 +1174,19 @@ async function collectLiveZcodeInputs(
     if (sessions.length === 0) return []
 
     const inputs: LiveSessionInput[] = []
+    const genWinMs = LIVE_GENERATING_WINDOW_SECONDS * 1000
     for (const s of sessions) {
       const usageRows = db.query<{
         model_id: string
         input_tokens: number
         output_tokens: number
+        reasoning_tokens: number
         cache_read_input_tokens: number
         cache_creation_input_tokens: number
         started_at: number
         completed_at: number | null
       }>(
-        `SELECT model_id, input_tokens, output_tokens, cache_read_input_tokens,
+        `SELECT model_id, input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens,
                 cache_creation_input_tokens, started_at, completed_at
          FROM model_usage
          WHERE session_id = ?
@@ -972,7 +1197,7 @@ async function collectLiveZcodeInputs(
 
       const latestAny = usageRows[0]
       const latestNonZero = usageRows.find(
-        r => (r.input_tokens ?? 0) > 0 || (r.output_tokens ?? 0) > 0 || (r.cache_read_input_tokens ?? 0) > 0,
+        r => (r.input_tokens ?? 0) > 0 || (r.output_tokens ?? 0) > 0 || (r.reasoning_tokens ?? 0) > 0 || (r.cache_read_input_tokens ?? 0) > 0,
       ) ?? latestAny
 
       const usageMs = latestAny ? (latestAny.completed_at ?? latestAny.started_at ?? 0) : 0
@@ -981,19 +1206,22 @@ async function collectLiveZcodeInputs(
 
       const model = latestNonZero?.model_id || null
       let contextTokens: number | null = null
-      let tokensPerSecond: number | undefined
       if (latestNonZero) {
         const inp = Math.max(latestNonZero.input_tokens ?? 0, latestNonZero.cache_read_input_tokens ?? 0)
-        const out = latestNonZero.output_tokens ?? 0
+        const out = (latestNonZero.output_tokens ?? 0) + (latestNonZero.reasoning_tokens ?? 0)
         const cw = latestNonZero.cache_creation_input_tokens ?? 0
         if (inp + out + cw > 0) contextTokens = inp + out + cw
-        if (out > 0 && latestNonZero.started_at > 0) {
-          const endAt = latestNonZero.completed_at ?? nowMs
-          if (endAt > latestNonZero.started_at) {
-            tokensPerSecond = clampLiveTps(out, endAt - latestNonZero.started_at)
-          }
+      }
+      // 仅使用最新一条 model_usage 计算速率，且计入独立的 reasoning_tokens，避免借用历史旧行速率
+      let tokensPerSecond: number | undefined
+      if (latestAny) {
+        const genTok = (latestAny.output_tokens ?? 0) + (latestAny.reasoning_tokens ?? 0)
+        const endAt = latestAny.completed_at ?? nowMs
+        if (genTok > 0 && latestAny.started_at > 0 && endAt > latestAny.started_at && (nowMs - endAt) <= genWinMs) {
+          tokensPerSecond = clampLiveTps(genTok, endAt - latestAny.started_at)
         }
       }
+      const turnEnded = Boolean(latestAny && latestAny.completed_at !== null)
 
       inputs.push({
         id: s.id,
@@ -1007,6 +1235,7 @@ async function collectLiveZcodeInputs(
         lastActivityMs,
         subagentActivityMs: [],
         ...(tokensPerSecond !== undefined ? { tokensPerSecond } : {}),
+        ...(turnEnded ? { turnEnded: true } : {}),
       })
     }
     return inputs
@@ -1017,10 +1246,87 @@ async function collectLiveZcodeInputs(
   }
 }
 
+let cachedProcNames: { at: number; set: Set<string> } | null = null
+
+export function isHarnessProcessRunning(runningExes: Set<string>, provider: string): boolean {
+  const isInstaller = (p: string) => p.includes('uninstall') || p.includes('updater') || p.includes('setup')
+  switch (provider) {
+    case 'dsh':
+      for (const p of runningExes) {
+        if (!isInstaller(p) && (p === 'dsh.exe' || p === 'dsh' || p === 'deepseek-harness.exe' || p === 'deepseek-harness' || p.includes('deepseek harness'))) return true
+      }
+      return false
+    case 'codex':
+      return runningExes.has('codex.exe') || runningExes.has('codex') || runningExes.has('codex-app.exe')
+    case 'zcode':
+      for (const p of runningExes) {
+        if (!isInstaller(p) && (p === 'zcode.exe' || p === 'zcode' || p === 'zcode-cli.exe' || p.startsWith('zcode'))) return true
+      }
+      return false
+    case 'kimicode':
+      return runningExes.has('kimi.exe') || runningExes.has('kimi') || runningExes.has('kimi-code.exe') || runningExes.has('kimicode.exe')
+    case 'antigravity':
+      for (const p of runningExes) {
+        if (!isInstaller(p) && (p === 'antigravity.exe' || p === 'antigravity' || p === 'antigravity-cli.exe' || p === 'antigravity-ide.exe' || p === 'language_server.exe' || p.startsWith('language_server_'))) return true
+      }
+      return false
+    case 'claude':
+      return runningExes.has('claude.exe') || runningExes.has('claude') || runningExes.has('claude-code.exe') || runningExes.has('node.exe') || runningExes.has('node')
+    default:
+      return true
+  }
+}
+
+export function filterExitedProviderSessions(
+  inputs: LiveSessionInput[],
+  runningExes: Set<string>,
+  nowMs: number,
+): LiveSessionInput[] {
+  return inputs.filter(inp => {
+    if (isHarnessProcessRunning(runningExes, inp.provider)) return true
+    if (inp.turnEnded) return false
+    const lastMs = Math.max(inp.lastActivityMs, ...inp.subagentActivityMs)
+    return lastMs > 0 && (nowMs - lastMs) <= EXITED_PROCESS_GRACE_MS
+  })
+}
+
+async function detectRunningProcessNames(nowMs: number): Promise<Set<string> | null> {
+  if (cachedProcNames && (nowMs - cachedProcNames.at) <= 3_000) {
+    return cachedProcNames.set
+  }
+  try {
+    const names = new Set<string>()
+    if (process.platform === 'win32') {
+      const { stdout } = await execFileAsync('tasklist', ['/FO', 'CSV', '/NH'], { timeout: 1500, windowsHide: true })
+      for (const line of stdout.split('\n')) {
+        const match = /^"([^"]+)"/.exec(line.trim())
+        if (match?.[1]) names.add(match[1].toLowerCase())
+      }
+    } else {
+      const { stdout } = await execFileAsync('ps', ['-eo', 'comm='], { timeout: 1500 })
+      for (const line of stdout.split('\n')) {
+        const name = basename(line.trim()).toLowerCase()
+        if (name) names.add(name)
+      }
+    }
+    if (names.size > 0) {
+      cachedProcNames = { at: nowMs, set: names }
+      return names
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
 export async function collectLiveSessions(
   nowMs: number = Date.now(),
   windowSeconds: number = LIVE_WINDOW_SECONDS,
 ): Promise<LiveSessionsBlock> {
-  const inputs = await collectLiveSessionInputs(nowMs, windowSeconds)
+  const [rawInputs, running] = await Promise.all([
+    collectLiveSessionInputs(nowMs, windowSeconds),
+    detectRunningProcessNames(nowMs),
+  ])
+  const inputs = running ? filterExitedProviderSessions(rawInputs, running, nowMs) : rawInputs
   return buildLiveSessions(inputs, nowMs, windowSeconds)
 }

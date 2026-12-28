@@ -27,6 +27,7 @@ pub const CMD_DEMO_LIGHTNING: u32 = 1013;
 pub const CMD_DEMO_STOP: u32 = 1014;
 pub const CMD_REFRESH_PRICING: u32 = 1020;
 pub const CMD_CHECK_OR_APPLY_UPDATE: u32 = 1025;
+pub const CMD_SKIP_UPDATE: u32 = 1026;
 pub const CMD_TOGGLE_TOPMOST: u32 = 1030;
 pub const CMD_TOGGLE_AUTOSTART: u32 = 1031;
 pub const CMD_QUIT: u32 = 1099;
@@ -207,6 +208,14 @@ impl SystemTray {
                 CMD_CHECK_OR_APPLY_UPDATE as usize,
                 &upd_label,
             );
+            if let UpdateStatus::Available { version, .. } = update_status {
+                append(
+                    hmenu,
+                    MF_STRING,
+                    CMD_SKIP_UPDATE as usize,
+                    &format!("跳过此版本 (v{version})"),
+                );
+            }
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             append(
                 hmenu,

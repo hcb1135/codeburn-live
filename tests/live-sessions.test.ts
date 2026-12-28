@@ -2,7 +2,19 @@ import { describe, expect, it } from 'vitest'
 import { mkdir, mkdtemp, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
-import { LIVE_WINDOW_SECONDS, TAIL_BYTES, buildLiveSessions, collectKimicodeInputs, collectLiveSessionInputs, scanTranscript, type LiveSessionInput } from '../src/live-sessions.js'
+import {
+  LIVE_WINDOW_SECONDS,
+  TAIL_BYTES,
+  advanceAntigravityStreamSample,
+  buildLiveSessions,
+  collectKimicodeInputs,
+  collectLiveSessionInputs,
+  filterExitedProviderSessions,
+  parseCodexTail,
+  scanTranscript,
+  type LiveSessionInput,
+} from '../src/live-sessions.js'
+import { collectLiveDshInputs } from '../src/providers/dsh.js'
 import { claudeConfigSourceId } from '../src/providers/claude.js'
 
 const NOW = Date.parse('2026-09-01T12:00:00.000Z')
@@ -341,5 +353,96 @@ describe('buildLiveSessions real-time token speed rollup', () => {
     expect(block.totalTokensPerSecond).toBeCloseTo(250.0)
     expect(block.sessions.find(s => s.id === 'agy-main')?.tokensPerSecond).toBe(112.4)
     expect(block.sessions.find(s => s.id === 'claude-idle')?.tokensPerSecond).toBeUndefined()
+  })
+
+  it('does not swallow short-interval Antigravity stream deltas or stall forever', () => {
+    const t0 = NOW
+    const s0 = advanceAntigravityStreamSample(undefined, 10, 500, t0 - 1000, t0)
+    const s1 = advanceAntigravityStreamSample(s0.sample, 10, 900, t0 - 1000, t0 + 180)
+    expect(s1.sample.anchorBytes).toBe(500)
+    expect(s1.sample.anchorAtMs).toBe(t0)
+
+    const s2 = advanceAntigravityStreamSample(s1.sample, 10, 1300, t0 - 1000, t0 + 360)
+    expect(s2.tps).toBeGreaterThan(400)
+    expect(s2.sample.anchorBytes).toBe(1300)
+
+    // 空轮询在 6s 内短暂保持平滑值，但绝不重置 lastProgressAtMs
+    const s3 = advanceAntigravityStreamSample(s2.sample, 10, 1300, t0 - 1000, t0 + 860)
+    expect(s3.tps).toBe(s2.tps)
+    expect(s3.sample.lastProgressAtMs).toBe(t0 + 360)
+
+    // 停滞超过 6s 必须归零
+    const s4 = advanceAntigravityStreamSample(s3.sample, 10, 1300, t0 - 1000, t0 + 7000)
+    expect(s4.tps).toBeUndefined()
+  })
+
+  it('computes modern Codex TPS from token_usage_record and step boundaries', () => {
+    const tail = [
+      JSON.stringify({ timestamp: '2026-12-28T03:16:41.164Z', type: 'response_item', payload: { type: 'custom_tool_call_output' } }),
+      JSON.stringify({ timestamp: '2026-12-28T03:16:41.166Z', type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { output_tokens: 142, total_tokens: 54571 } } } }),
+      JSON.stringify({ timestamp: '2026-12-28T03:16:47.674Z', type: 'event_msg', payload: { type: 'item_completed' } }),
+      JSON.stringify({ timestamp: '2026-12-28T03:16:47.678Z', type: 'response_item', payload: { type: 'message', role: 'assistant' } }),
+      JSON.stringify({ timestamp: '2026-12-28T03:16:47.680Z', type: 'token_usage_record', payload: { model: 'gpt-6.3-astra', usage: { output_tokens: 204, total_tokens: 54897 } } }),
+      JSON.stringify({ timestamp: '2026-12-28T03:16:47.681Z', type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { output_tokens: 204, total_tokens: 54897 } } } }),
+      JSON.stringify({ timestamp: '2026-12-28T03:16:47.707Z', type: 'event_msg', payload: { type: 'task_complete' } }),
+    ].join('\n')
+    const parsed = parseCodexTail(tail)
+    expect(parsed.turnEnded).toBe(true)
+    expect(parsed.model).toBe('gpt-6.3-astra')
+    expect(parsed.tokensPerSecond).toBeGreaterThan(30)
+    expect(parsed.tokensPerSecond).toBeLessThan(33)
+  })
+
+  it('uses full turn duration for multi-chunk Claude assistant messages with same id', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'claude-tps-'))
+    const path = join(dir, 'multi.jsonl')
+    await writeFile(path, [
+      JSON.stringify({ type: 'user', sessionId: 's1', cwd: '/repo', gitBranch: 'main', timestamp: '2026-09-01T12:00:00.000Z' }),
+      JSON.stringify({ type: 'assistant', timestamp: '2026-09-01T12:00:29.500Z', message: { id: 'msg_1', role: 'assistant', model: 'claude-sonnet-4-6', usage: { input_tokens: 1000, output_tokens: 2950 } } }),
+      JSON.stringify({ type: 'assistant', timestamp: '2026-09-01T12:00:30.000Z', message: { id: 'msg_1', role: 'assistant', model: 'claude-sonnet-4-6', usage: { input_tokens: 1000, output_tokens: 3000 } } }),
+    ].join('\n'))
+    const scan = await scanTranscript(path)
+    // 3000 tok / 30s = 100 tok/s，而非错误使用 0.5s 算出的 2000 tok/s
+    expect(scan.tokensPerSecond).toBeCloseTo(100.0, 1)
+  })
+
+  it('filters empty DSH sessions, handles second-resolution stream times, and drops exited harness processes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-live-'))
+    const emptyDir = join(root, 'sessions', 'proj-a', 'session-empty')
+    const activeDir = join(root, 'sessions', 'proj-b', 'session-real')
+    await mkdir(emptyDir, { recursive: true })
+    await mkdir(activeDir, { recursive: true })
+
+    await writeFile(join(emptyDir, 'session.v4.jsonl'), [
+      JSON.stringify({ type: 'session', version: 4, id: 'empty', cwd: '/proj-a' }),
+      JSON.stringify({ type: 'permission/preset', time: NOW - 3000 }),
+      JSON.stringify({ type: 'model/selection', time: NOW - 1000 }),
+    ].join('\n'))
+
+    const nowSec = Math.floor(NOW / 1000)
+    await writeFile(join(activeDir, 'session.v4.jsonl'), [
+      JSON.stringify({ type: 'session', version: 4, id: 'real', cwd: '/proj-b', createdAt: NOW - 60_000 }),
+      JSON.stringify({
+        type: 'assistant/message',
+        time: nowSec - 4,
+        data: {
+          model: 'deepseek-flash',
+          usage: { inputTokens: 1000, outputTokens: 500 },
+          stream: [{ type: 'chunk', time: nowSec - 9 }, { type: 'chunk', time: nowSec - 4 }],
+        },
+      }),
+      JSON.stringify({ type: 'turn/end', time: NOW - 3900 }),
+      JSON.stringify({ type: 'model/selection', time: NOW - 500 }),
+    ].join('\n'))
+
+    const inputs = await collectLiveDshInputs(NOW, LIVE_WINDOW_SECONDS * 1000, root)
+    expect(inputs.map(i => i.id)).toEqual(['real'])
+    expect(inputs[0]!.tokensPerSecond).toBeCloseTo(100.0, 1)
+    expect(inputs[0]!.lastActivityMs).toBe(NOW - 3900)
+    expect(inputs[0]!.turnEnded).toBe(true)
+
+    // 进程退出后立即移除，不再滞留 10 分钟
+    expect(filterExitedProviderSessions(inputs, new Set(['explorer.exe']), NOW)).toEqual([])
+    expect(filterExitedProviderSessions(inputs, new Set(['deepseek harness.exe']), NOW)).toHaveLength(1)
   })
 })

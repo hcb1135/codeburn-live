@@ -288,6 +288,38 @@ pub fn format_calls_compact(n: u64) -> String {
     }
 }
 
+pub const GENERATING_HOLD_SECONDS: f64 = 10.0;
+pub const GENERATING_DECAY_END_SECONDS: f64 = 15.0;
+
+/// 统一计算单个会话的空闲秒数、生成状态及平滑衰减后的有效速率（tok/s）。
+/// 与后端 LIVE_GENERATING_WINDOW_SECONDS = 15 严格对齐，彻底消除 15s 断崖归零、卡片与顶栏打架及虚假 18 tok/s 问题。
+pub fn eval_live_session_rate(sess: &LiveSession, now_ms: i64) -> (u64, bool, f64) {
+    let idle_f = if sess.last_activity_ms > 0 {
+        ((now_ms - sess.last_activity_ms).max(0) as f64) / 1000.0
+    } else {
+        sess.idle_seconds as f64
+    };
+    let idle_u = idle_f.round() as u64;
+    if idle_f >= GENERATING_DECAY_END_SECONDS {
+        return (idle_u, false, 0.0);
+    }
+    let decay = if idle_f <= GENERATING_HOLD_SECONDS {
+        1.0
+    } else {
+        ((GENERATING_DECAY_END_SECONDS - idle_f)
+            / (GENERATING_DECAY_END_SECONDS - GENERATING_HOLD_SECONDS))
+            .clamp(0.0, 1.0)
+    };
+    let decayed_tps = sess
+        .tokens_per_second
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(|v| ((v * decay) * 10.0).round() / 10.0)
+        .filter(|&v| v >= 0.5)
+        .unwrap_or(0.0);
+    let is_gen = idle_f <= GENERATING_HOLD_SECONDS || decayed_tps >= 0.5;
+    (idle_u, is_gen, decayed_tps)
+}
+
 pub fn format_tps(tps: f64) -> String {
     if !tps.is_finite() || tps < 0.5 {
         return "0".to_string();

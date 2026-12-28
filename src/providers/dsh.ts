@@ -829,6 +829,7 @@ export type LiveDshSessionInput = {
   lastActivityMs: number
   subagentActivityMs: number[]
   tokensPerSecond?: number
+  turnEnded?: boolean
 }
 
 async function readDshTailLines(filePath: string): Promise<string[]> {
@@ -935,15 +936,23 @@ export async function collectLiveDshInputs(
     const sessionId = typeof header?.id === 'string' && header.id
       ? header.id
       : basename(dirname(c.filePath)).replace(/^session-/, '')
-    const startedMs = typeof header?.time === 'number' && header.time > 0
-      ? (header.time < MIN_REASONABLE_TIMESTAMP_MS ? header.time * 1000 : header.time)
+    const rawStart = typeof header?.createdAt === 'number' && header.createdAt > 0
+      ? header.createdAt
+      : (typeof header?.time === 'number' && header.time > 0 ? header.time : 0)
+    const startedMs = rawStart > 0
+      ? (rawStart < MIN_REASONABLE_TIMESTAMP_MS ? rawStart * 1000 : rawStart)
       : c.birthtimeMs
 
     const tailLines = await readDshTailLines(c.filePath)
     let model: string | null = headerModel
+    let modelFromEvent = false
     let contextTokens: number | null = null
     let tokensPerSecond: number | undefined
-    let lastEventMs = 0
+    let lastSubstantiveMs = 0
+    let hasSubstantiveActivity = false
+    let turnEnded = false
+    let sawSubstantiveState = false
+    const generatingWindowMs = 15_000
 
     for (let i = tailLines.length - 1; i >= 0; i -= 1) {
       const line = tailLines[i]
@@ -954,18 +963,50 @@ export async function collectLiveDshInputs(
       } catch {
         continue
       }
-      if (lastEventMs === 0 && typeof ev.time === 'number' && ev.time > 0) {
-        lastEventMs = ev.time < MIN_REASONABLE_TIMESTAMP_MS ? ev.time * 1000 : ev.time
-      }
-      if (model === headerModel) {
-        const msgModel = ev.data?.message?.source?.model
-        const ctxModel = ev.data?.model
-        if (typeof msgModel === 'string' && msgModel) model = msgModel
-        else if (typeof ctxModel === 'string' && ctxModel) model = ctxModel
-      }
+      const evType = typeof ev.type === 'string' ? ev.type : ''
+      const evTimeMs = typeof ev.time === 'number' && ev.time > 0
+        ? (ev.time < MIN_REASONABLE_TIMESTAMP_MS ? ev.time * 1000 : ev.time)
+        : 0
       const usage = ev.data?.usage
         ?? (ev.data?.chunk?.type === 'usage' ? ev.data.chunk.usage : undefined)
         ?? usageFromStream(ev.data?.stream)
+      const isPassiveConfig = evType === 'session'
+        || evType === 'model/selection'
+        || evType === 'permission/preset'
+        || evType === 'sandbox/mode'
+        || evType === 'approval/policy'
+      const isSubstantive = !isPassiveConfig && (
+        usage !== undefined
+        || evType === 'user/message'
+        || evType === 'assistant/message'
+        || evType === 'assistant/attempt'
+        || evType === 'assistant/chunk'
+        || evType === 'turn/start'
+        || evType === 'turn/end'
+        || evType === 'step/start'
+        || evType === 'step/end'
+        || evType === 'tool/call'
+        || evType === 'tool/result'
+        || evType === 'job/registered'
+        || evType === 'job/settled'
+      )
+
+      if (isSubstantive) {
+        hasSubstantiveActivity = true
+        if (!sawSubstantiveState) {
+          sawSubstantiveState = true
+          turnEnded = evType === 'turn/end'
+        }
+        if (lastSubstantiveMs === 0 && evTimeMs > 0) {
+          lastSubstantiveMs = evTimeMs
+        }
+      }
+      if (!modelFromEvent) {
+        const msgModel = ev.data?.message?.source?.model
+        const ctxModel = ev.data?.model
+        if (typeof msgModel === 'string' && msgModel) { model = msgModel; modelFromEvent = true }
+        else if (typeof ctxModel === 'string' && ctxModel) { model = ctxModel; modelFromEvent = true }
+      }
       if (contextTokens === null && usage) {
         const total = numberOrZero(usage.inputTokens) + numberOrZero(usage.cacheReadTokens) + numberOrZero(usage.cacheWriteTokens) + numberOrZero(usage.outputTokens)
         if (total > 0) contextTokens = total
@@ -974,20 +1015,23 @@ export async function collectLiveDshInputs(
         const outTok = numberOrZero(usage.outputTokens)
         const s0 = ev.data.stream[0]?.time
         const s1 = ev.data.stream.at(-1)?.time ?? ev.time
-        if (outTok > 0 && typeof s0 === 'number' && typeof s1 === 'number' && s1 > s0) {
+        if (outTok > 0 && typeof s0 === 'number' && typeof s1 === 'number') {
+          const s0Ms = s0 < MIN_REASONABLE_TIMESTAMP_MS ? s0 * 1000 : s0
           const s1Ms = s1 < MIN_REASONABLE_TIMESTAMP_MS ? s1 * 1000 : s1
-          const durMs = s1 - s0
-          if (nowMs - s1Ms <= windowMs && durMs >= 250 && durMs <= 10 * 60 * 1000) {
+          const durMs = s1Ms - s0Ms
+          if (nowMs - s1Ms <= generatingWindowMs && durMs >= 250 && durMs <= 10 * 60 * 1000) {
             tokensPerSecond = Math.round(Math.min(outTok / (durMs / 1000), 2000) * 10) / 10
           }
         }
       }
-      if (lastEventMs > 0 && model && model !== headerModel && contextTokens !== null && tokensPerSecond !== undefined) break
+      if (hasSubstantiveActivity && lastSubstantiveMs > 0 && modelFromEvent && contextTokens !== null && tokensPerSecond !== undefined) break
     }
 
-    // 若日志内部最新事件时间戳早于活跃窗口（例如旧文件仅被外部工具触碰 mtime），直接跳过避免误报
-    if (lastEventMs > 0 && nowMs - lastEventMs > windowMs) return
-    const effectiveLastActivityMs = lastEventMs > 0 ? lastEventMs : c.mtimeMs
+    // 过滤从未产生真实对话/调用的空初始化会话
+    if (!hasSubstantiveActivity) return
+    // 若日志内部最新实质事件时间戳早于活跃窗口，直接跳过避免误报
+    if (lastSubstantiveMs > 0 && nowMs - lastSubstantiveMs > windowMs) return
+    const effectiveLastActivityMs = lastSubstantiveMs > 0 ? lastSubstantiveMs : c.mtimeMs
 
     inputs.push({
       id: sessionId,
@@ -1001,6 +1045,7 @@ export async function collectLiveDshInputs(
       lastActivityMs: effectiveLastActivityMs,
       subagentActivityMs: [],
       ...(tokensPerSecond !== undefined ? { tokensPerSecond } : {}),
+      ...(turnEnded ? { turnEnded: true } : {}),
     })
   }))
 

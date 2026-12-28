@@ -165,6 +165,33 @@ function formatIdle(seconds: number): string {
   return `${Math.floor(seconds / 60)}m`
 }
 
+const GENERATING_HOLD_SECONDS = 10
+const GENERATING_DECAY_END_SECONDS = 15
+
+function evalLiveSessionRate(
+  session: LiveSession,
+  nowMs: number,
+): { idleSeconds: number; isGenerating: boolean; decayedTps: number } {
+  const ms = Date.parse(session.lastActivityAt)
+  const idleF = Number.isFinite(ms) ? Math.max(0, (nowMs - ms) / 1000) : session.idleSeconds
+  const idleSeconds = Math.round(idleF)
+  if (idleF >= GENERATING_DECAY_END_SECONDS) {
+    return { idleSeconds, isGenerating: false, decayedTps: 0 }
+  }
+  const decay = idleF <= GENERATING_HOLD_SECONDS
+    ? 1
+    : Math.max(0, Math.min(1, (GENERATING_DECAY_END_SECONDS - idleF) / (GENERATING_DECAY_END_SECONDS - GENERATING_HOLD_SECONDS)))
+  const raw = typeof session.tokensPerSecond === 'number' && Number.isFinite(session.tokensPerSecond) && session.tokensPerSecond > 0
+    ? Math.round(session.tokensPerSecond * decay * 10) / 10
+    : 0
+  const decayedTps = raw >= 0.5 ? raw : 0
+  return {
+    idleSeconds,
+    isGenerating: idleF <= GENERATING_HOLD_SECONDS || decayedTps >= 0.5,
+    decayedTps,
+  }
+}
+
 function formatTps(tps: number): string {
   if (!Number.isFinite(tps) || tps < 0.5) return '0'
   if (tps >= 100) return String(Math.round(tps))
@@ -205,9 +232,6 @@ export function WidgetApp() {
   const [bumpedModels, setBumpedModels] = useState<Set<string>>(new Set())
   const [rankUps, setRankUps] = useState<Set<string>>(new Set())
   const inFlightRef = useRef<boolean>(false)
-  // 记录跨刷新周期的全量生成（output + reasoning/thinking）Token 增量速率，兜底所有 Provider
-  const prevOutputSampleRef = useRef<{ period: Period; outputTokens: number; at: number } | null>(null)
-  const [deltaSpeedSample, setDeltaSpeedSample] = useState<{ tps: number; at: number } | null>(null)
   const [demoSpeedTps, setDemoSpeedTps] = useState<number | null>(null)
   const demoTimersRef = useRef<{ interval: ReturnType<typeof setInterval> | null; timeout: ReturnType<typeof setTimeout> | null }>({
     interval: null,
@@ -340,24 +364,6 @@ export function WidgetApp() {
     setSyncing(true)
     try {
       const data = await window.codeburn.getOverview(targetPeriod, 'all', undefined, null, background, 'local')
-      const now = Date.now()
-      const currentOut = data?.current?.outputTokens ?? 0
-      const prevSample = prevOutputSampleRef.current
-      if (prevSample && prevSample.period === targetPeriod) {
-        const dtSec = (now - prevSample.at) / 1000
-        const deltaOut = currentOut - prevSample.outputTokens
-        if (deltaOut > 0 && dtSec >= 0.5 && dtSec <= 25) {
-          const instantTps = Math.min(2000, deltaOut / dtSec)
-          setDeltaSpeedSample(prev => {
-            const recentPrev = prev && (now - prev.at) <= 12_000 ? prev.tps : null
-            const blended = recentPrev !== null ? recentPrev * 0.35 + instantTps * 0.65 : instantTps
-            return { tps: Math.round(blended * 10) / 10, at: now }
-          })
-        }
-      } else if (prevSample && prevSample.period !== targetPeriod) {
-        setDeltaSpeedSample(null)
-      }
-      prevOutputSampleRef.current = { period: targetPeriod, outputTokens: currentOut, at: now }
       setPayload(data)
       setLastSync(new Date())
       setErrorMsg(null)
@@ -402,11 +408,10 @@ export function WidgetApp() {
     [payload],
   )
 
-  // Tick every second while visible and there are live sessions or decaying delta speed
+  // Tick every second while visible and there are live sessions
   // so idleSeconds and live token speed decay smoothly even between memoized backend snapshots.
-  const hasActiveSpeedDecay = deltaSpeedSample !== null && (nowMs - deltaSpeedSample.at) <= 20_000
   useEffect(() => {
-    if (liveSessions.length === 0 && !hasActiveSpeedDecay) return
+    if (liveSessions.length === 0) return
     setNowMs(Date.now())
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') {
@@ -414,7 +419,7 @@ export function WidgetApp() {
       }
     }, 1000)
     return () => clearInterval(timer)
-  }, [liveSessions.length, hasActiveSpeedDecay])
+  }, [liveSessions.length])
 
   const rankedModels = useMemo(() => {
     const list = [...(payload?.current?.topModels ?? [])]
@@ -565,45 +570,23 @@ export function WidgetApp() {
     (payload?.current?.cacheReadTokens ?? 0) +
     (payload?.current?.cacheWriteTokens ?? 0)
   const isHydrating = payload?.hydration && !payload.hydration.complete
-  const activeCount = liveSessions.length
-  const generatingCount = liveSessions.filter(s => {
-    const ms = Date.parse(s.lastActivityAt)
-    const idle = Number.isFinite(ms) ? Math.max(0, Math.round((nowMs - ms) / 1000)) : s.idleSeconds
-    return idle <= 10
-  }).length
-
-  // 计算当前全部正在生成 Agent 的总实时 Token 速度（包含输出与思考 Token，并按空闲时间平滑衰减）
-  const liveTotalTps = useMemo(() => {
+  const { generatingCount, liveTotalTps } = useMemo(() => {
+    let genCount = 0
     let sessionSum = 0
     for (const s of liveSessions) {
-      const ms = Date.parse(s.lastActivityAt)
-      const idle = Number.isFinite(ms) ? Math.max(0, (nowMs - ms) / 1000) : s.idleSeconds
-      if (idle >= 22) continue
-      const decay = idle <= 10 ? 1 : (22 - idle) / 12
-      if (typeof s.tokensPerSecond === 'number' && Number.isFinite(s.tokensPerSecond) && s.tokensPerSecond > 0) {
-        sessionSum += s.tokensPerSecond * decay
-      } else if (idle <= 8) {
-        // 刚刚开始写入但尚未落盘首条完整 usage 时提供温和启动流光基线
-        sessionSum += 18 * decay
-      }
+      const ev = evalLiveSessionRate(s, nowMs)
+      if (ev.isGenerating) genCount += 1
+      sessionSum += ev.decayedTps
     }
-
-    let deltaDecayed = 0
-    if (deltaSpeedSample && deltaSpeedSample.tps > 0) {
-      const ageSec = Math.max(0, (nowMs - deltaSpeedSample.at) / 1000)
-      if (ageSec < 18) {
-        const decay = ageSec <= 8 ? 1 : (18 - ageSec) / 10
-        deltaDecayed = deltaSpeedSample.tps * decay
-      }
-    }
-
-    const combined = Math.max(sessionSum, deltaDecayed)
-    return combined >= 0.5 ? Math.round(combined * 10) / 10 : 0
-  }, [liveSessions, deltaSpeedSample, nowMs])
+    const total = sessionSum >= 0.5 ? Math.round(sessionSum * 10) / 10 : 0
+    return { generatingCount: genCount, liveTotalTps: total }
+  }, [liveSessions, nowMs])
 
   const isDemoSpeed = demoSpeedTps !== null
   const effectiveTps = demoSpeedTps !== null ? demoSpeedTps : liveTotalTps
-  const auraProfile = useMemo(() => computeAuraProfile(effectiveTps), [effectiveTps])
+  // 当有任务刚启动写作但暂未测出 tok/s 时，仅给流光背景提供温和启动基线，绝不把虚假数字展示到界面
+  const auraTps = effectiveTps >= 0.5 ? effectiveTps : (generatingCount > 0 ? 16 : 0)
+  const auraProfile = useMemo(() => computeAuraProfile(auraTps), [auraTps])
   const isLightningOverdrive = effectiveTps >= LIGHTNING_THRESHOLD_TPS
   const auraCssVars = useMemo(() => {
     const [pr, pg, pb] = auraProfile.primaryRgb
@@ -701,7 +684,7 @@ export function WidgetApp() {
     <div className="morph-viewport">
       <div
         className={morphClass}
-        data-active-aura={effectiveTps >= 1 ? 'true' : 'false'}
+        data-active-aura={auraTps >= 0.5 ? 'true' : 'false'}
         data-lightning={isLightningOverdrive ? 'true' : 'false'}
         style={cardStyle}
         onContextMenu={e => e.preventDefault()}
@@ -801,13 +784,13 @@ export function WidgetApp() {
                   <span className="pill-metric-sub">Tok</span>
                 </div>
 
-                {effectiveTps >= 1 ? (
+                {effectiveTps >= 0.5 ? (
                   <div
                     className={`pill-metric-row pill-speed-row${isLightningOverdrive ? ' lightning' : ''}`}
                     title={`${isDemoSpeed ? '[光效演示] ' : ''}全 Agent 实时生成总速 ${formatTps(effectiveTps)} tok/s（含输出与思考）· 今日总请求 ${totalCalls.toLocaleString()} 次`}
                   >
                     <span className="pill-metric-val pill-speed-val">
-                      {Math.round(effectiveTps)}
+                      {formatTps(effectiveTps)}
                     </span>
                     <span className="pill-metric-sub pill-speed-sub">{isDemoSpeed ? '演示' : 'tok/s'}</span>
                   </div>
@@ -846,7 +829,7 @@ export function WidgetApp() {
           )}
         </div>
         <div className="titlebar-right">
-          {effectiveTps >= 1 && (
+          {effectiveTps >= 0.5 && (
             <span
               className={`speed-pill${isLightningOverdrive ? ' lightning' : ''}`}
               title={`${isDemoSpeed ? '[光效演示模式] ' : ''}当前全部活跃 Agent 实时生成总速（含输出与思考 Token）· ${generatingCount} 个活跃生成任务 · ${auraProfile.stageLabel}${isLightningOverdrive ? '（已触发 500+ 最高层裂纹闪电）' : ''}`}
@@ -944,11 +927,7 @@ export function WidgetApp() {
           ) : (
             <div className="harness-list">
               {liveSessions.map(session => {
-                const activityMs = Date.parse(session.lastActivityAt)
-                const idleSeconds = Number.isFinite(activityMs)
-                  ? Math.max(0, Math.round((nowMs - activityMs) / 1000))
-                  : session.idleSeconds
-                const isGenerating = idleSeconds <= 8
+                const { idleSeconds, isGenerating, decayedTps } = evalLiveSessionRate(session, nowMs)
                 const ctxPct =
                   session.contextTokens != null && session.contextWindow != null && session.contextWindow > 0
                     ? Math.min(100, Math.round((session.contextTokens / session.contextWindow) * 100))
@@ -982,8 +961,8 @@ export function WidgetApp() {
                       </div>
                       <span className={`status-tag ${isGenerating ? 'running' : 'waiting'}`}>
                         {isGenerating
-                          ? (session.tokensPerSecond && session.tokensPerSecond >= 1
-                            ? `● 生成中 · ${Math.round(session.tokensPerSecond)} t/s`
+                          ? (decayedTps >= 0.5
+                            ? `● 生成中 · ${formatTps(decayedTps)} t/s`
                             : `● 生成中 · ${formatIdle(idleSeconds)}`)
                           : `○ 等待 · ${formatIdle(idleSeconds)}`}
                       </span>
@@ -1123,7 +1102,7 @@ export function WidgetApp() {
           </div>
         )}
         <SpeedAuraCanvas
-          tokensPerSecond={effectiveTps}
+          tokensPerSecond={auraTps}
           borderRadius={isPanelTarget ? 14 : 24}
         />
       </div>

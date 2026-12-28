@@ -1,6 +1,6 @@
 {
   "name": "codeburn",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "CodeBurn Live — Community fork of CodeBurn with native Win32/Direct2D real-time widget, multi-source pricing, and local web dashboard",
   "type": "module",
   "main": "./dist/cli.js",

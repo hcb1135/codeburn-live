@@ -33,14 +33,18 @@ use crate::renderer::{HitAction, NativeRenderer, RenderInput};
 use crate::tray::{
     load_embedded_icon, SystemTray, CMD_CHECK_OR_APPLY_UPDATE, CMD_DEMO_LIGHTNING, CMD_DEMO_LOW,
     CMD_DEMO_MID, CMD_DEMO_RAMP, CMD_DEMO_STOP, CMD_OPEN_WEB, CMD_QUIT, CMD_REFRESH_PRICING,
-    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_EXPAND, CMD_TOGGLE_TOPMOST, WM_TRAY_ICON,
+    CMD_SKIP_UPDATE, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_EXPAND, CMD_TOGGLE_TOPMOST, WM_TRAY_ICON,
 };
 use crate::types::{
-    format_cost, format_tps, now_epoch_ms, DemoSpeedCmd, LiveSession, LiveSessionsBlock,
-    OpenDropdown, OverviewSnapshot, Period, PricingRefreshResult, SortMetric, UpdateStatus,
-    APP_VERSION, CADENCE_CHOICES, PANEL_H, PANEL_RADIUS, PANEL_W, PILL_H, PILL_RADIUS, PILL_W,
+    eval_live_session_rate, format_cost, format_tps, now_epoch_ms, DemoSpeedCmd, LiveSession,
+    LiveSessionsBlock, OpenDropdown, OverviewSnapshot, Period, PricingRefreshResult, SortMetric,
+    UpdateStatus, APP_VERSION, CADENCE_CHOICES, PANEL_H, PANEL_RADIUS, PANEL_W, PILL_H,
+    PILL_RADIUS, PILL_W,
 };
-use crate::updater::{check_for_update, download_and_verify_installer, load_updater_settings};
+use crate::updater::{
+    check_for_update, download_and_verify_installer, is_version_skipped, load_updater_settings,
+    load_updater_state, next_auto_update_delay_secs, save_updater_state, should_notify_version,
+};
 use crate::win_util::{
     compute_expanded_bounds, get_autostart_enabled, get_work_area_for_point,
     launch_installer_autoupdate, set_autostart_enabled, show_confirm_dialog, show_info_dialog,
@@ -48,6 +52,9 @@ use crate::win_util::{
 };
 
 const WM_WAKE_EVENTS: u32 = WM_USER + 102;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const TIMER_FRAME: usize = 1;
 const TIMER_HOVER: usize = 2;
 
@@ -65,6 +72,7 @@ enum BgRequest {
     FetchOverview { period: Period, force: bool },
     RefreshPricing,
     CheckUpdate { manual: bool },
+    SystemResumed,
     InstallUpdate { version: String, url: String, sha256: String, size: u64 },
     Shutdown,
 }
@@ -254,8 +262,6 @@ struct WidgetAppState {
     bumped_models: HashSet<String>,
     rank_ups: HashSet<String>,
     highlight_until: Option<Instant>,
-    prev_out_sample: Option<(Period, u64, Instant)>,
-    delta_speed_sample: Option<(f64, Instant)>,
     demo_mode: DemoMode,
 
     syncing: bool,
@@ -290,37 +296,14 @@ impl WidgetAppState {
         let mut session_sum = 0.0_f64;
         let mut generating_count = 0usize;
         for s in &self.live_sessions {
-            let idle = if s.last_activity_ms > 0 {
-                ((now_ms - s.last_activity_ms).max(0) as f64) / 1000.0
-            } else {
-                s.idle_seconds as f64
-            };
-            if idle <= 10.0 {
+            let (_, is_gen, decayed_tps) = eval_live_session_rate(s, now_ms);
+            if is_gen {
                 generating_count += 1;
             }
-            if idle >= 22.0 {
-                continue;
-            }
-            let decay = if idle <= 10.0 { 1.0 } else { (22.0 - idle) / 12.0 };
-            if let Some(tps) = s.tokens_per_second.filter(|&v| v.is_finite() && v > 0.0) {
-                session_sum += tps * decay;
-            } else if idle <= 8.0 {
-                session_sum += 18.0 * decay;
-            }
+            session_sum += decayed_tps;
         }
-
-        let mut delta_decayed = 0.0_f64;
-        if let Some((tps, at)) = self.delta_speed_sample {
-            let age = at.elapsed().as_secs_f64();
-            if tps > 0.0 && age < 18.0 {
-                let decay = if age <= 8.0 { 1.0 } else { (18.0 - age) / 10.0 };
-                delta_decayed = tps * decay;
-            }
-        }
-
-        let combined = session_sum.max(delta_decayed);
-        let total = if combined >= 0.5 {
-            (combined * 10.0).round() / 10.0
+        let total = if session_sum >= 0.5 {
+            (session_sum * 10.0).round() / 10.0
         } else {
             0.0
         };
@@ -512,12 +495,12 @@ impl WidgetAppState {
                     self.live_sessions = block.sessions;
                     self.update_active_providers();
                     let now_ms = now_epoch_ms();
-                    let (tps, _) = self.compute_live_total_tps(now_ms);
-                    if tps > 0.4 {
+                    let (tps, gen_cnt) = self.compute_live_total_tps(now_ms);
+                    if tps >= 0.5 || gen_cnt > 0 {
                         self.ensure_anim_timer();
                     }
                     if let Some(tray) = &self.tray {
-                        let tip = if tps >= 1.0 {
+                        let tip = if tps >= 0.5 {
                             format!(
                                 "CodeBurn Live v{} · {} · ⚡ {} tok/s",
                                 APP_VERSION,
@@ -542,24 +525,6 @@ impl WidgetAppState {
                     }
                     match result {
                         Ok(snap) => {
-                            let now = Instant::now();
-                            if let Some((prev_p, prev_out, prev_at)) = self.prev_out_sample {
-                                let dt = now.duration_since(prev_at).as_secs_f64();
-                                if prev_p == period && snap.output_tokens > prev_out && (0.5..=25.0).contains(&dt) {
-                                    let inst = ((snap.output_tokens - prev_out) as f64 / dt).min(2000.0);
-                                    let blended = match self.delta_speed_sample {
-                                        Some((p_tps, p_at)) if p_at.elapsed().as_secs_f64() <= 12.0 => {
-                                            p_tps * 0.35 + inst * 0.65
-                                        }
-                                        _ => inst,
-                                    };
-                                    self.delta_speed_sample = Some(((blended * 10.0).round() / 10.0, now));
-                                    self.ensure_anim_timer();
-                                } else if prev_p != period {
-                                    self.delta_speed_sample = None;
-                                }
-                            }
-                            self.prev_out_sample = Some((period, snap.output_tokens, now));
                             self.update_model_diffs(&snap);
                             self.overview = snap;
                             self.error_msg = None;
@@ -581,6 +546,16 @@ impl WidgetAppState {
                         UpdateStatus::Available { version, notes, .. } => {
                             let ver_str = version.clone();
                             let notes_str = notes.trim().to_string();
+                            let mut upd_state = load_updater_state();
+                            if !manual && is_version_skipped(&upd_state, &ver_str) {
+                                // 后台静默检查尊重用户的“跳过此版本”选择
+                                self.update_status = UpdateStatus::Idle;
+                                continue;
+                            }
+                            if manual && is_version_skipped(&upd_state, &ver_str) {
+                                upd_state.skipped_version = None;
+                                save_updater_state(&upd_state);
+                            }
                             self.update_status = status;
                             self.update_notice = None;
                             if manual {
@@ -609,11 +584,16 @@ impl WidgetAppState {
                                         }
                                     }
                                 });
-                            } else if let Some(tray) = &self.tray {
-                                tray.show_balloon(
-                                    &format!("发现新版本 v{ver_str}"),
-                                    "展开面板或右键托盘菜单即可一键更新。",
-                                );
+                            } else if should_notify_version(&upd_state, &ver_str) {
+                                // 同一新版本只弹一次系统托盘气泡（防每 6 小时重复打扰），绿点与更新按钮常驻
+                                upd_state.last_notified_version = Some(ver_str.clone());
+                                save_updater_state(&upd_state);
+                                if let Some(tray) = &self.tray {
+                                    tray.show_balloon(
+                                        &format!("发现新版本 v{ver_str}"),
+                                        "展开面板或右键托盘菜单即可一键更新。",
+                                    );
+                                }
                             }
                         }
                         UpdateStatus::UpToDate => {
@@ -865,12 +845,20 @@ impl WidgetAppState {
         }
 
         let now_ms = now_epoch_ms();
-        let (live_tps, _) = self.compute_live_total_tps(now_ms);
+        let (live_tps, gen_cnt) = self.compute_live_total_tps(now_ms);
         let demo_tps = self.current_demo_tps();
         let effective_tps = demo_tps.unwrap_or(live_tps);
+        // 有活跃生成任务但暂未拿到实测速率时，仅用温和基线驱动流光，绝不污染展示数字
+        let aura_target_tps = if effective_tps >= 0.5 {
+            effective_tps
+        } else if gen_cnt > 0 && demo_tps.is_none() {
+            16.0
+        } else {
+            0.0
+        };
 
         let (card_w, card_h, card_r) = self.current_card_dims();
-        let aura_alive = self.aura.step(dt, effective_tps, card_w, card_h, card_r);
+        let aura_alive = self.aura.step(dt, aura_target_tps, card_w, card_h, card_r);
 
         if morph_active || aura_alive || demo_tps.is_some() || self.needs_repaint {
             self.paint_now();
@@ -1079,6 +1067,19 @@ impl WidgetAppState {
             CMD_CHECK_OR_APPLY_UPDATE => {
                 self.trigger_check_or_install_update();
             }
+            CMD_SKIP_UPDATE => {
+                if let UpdateStatus::Available { version, .. } = self.update_status.clone() {
+                    let mut st = load_updater_state();
+                    st.skipped_version = Some(version.clone());
+                    save_updater_state(&st);
+                    self.update_status = UpdateStatus::Idle;
+                    self.update_notice = Some((
+                        format!("已跳过更新 v{version}"),
+                        Instant::now() + Duration::from_secs(5),
+                    ));
+                    self.paint_now();
+                }
+            }
             CMD_TOGGLE_TOPMOST => {
                 self.always_on_top = !self.always_on_top;
                 unsafe {
@@ -1161,9 +1162,22 @@ fn spawn_background_workers(
             let mut last_fetch = Instant::now() - Duration::from_secs(60);
             // 启动 600ms 后后台静默同步一次权威今日数据（首帧已由本地缓存秒开呈现）
             let mut initial_pending = true;
-            // 启动 12 秒后静默检查一次软件更新，随后每 6 小时检查一次（零冷启开销）
-            let started_at = Instant::now();
-            let mut last_update_check: Option<Instant> = None;
+            // 自动检测更新状态机：
+            // 1. 冷启延迟 12 秒首检；
+            // 2. 启动/网络异常采用 1m -> 5m -> 15m 有限退避重试；
+            // 3. 成功后记录墙钟时间戳，常规每 6 小时检查一次；
+            // 4. 休眠唤醒（WM_POWERBROADCAST）若距上次成功检查 >= 2 小时，延迟 20 秒静默补检。
+            let mut next_update_at = Instant::now() + Duration::from_secs(12);
+            let mut consecutive_update_failures: u32 = 0;
+            let mut last_update_success_ms: i64 = load_updater_state().last_check_at_ms;
+
+            let record_update_success = |last_ms: &mut i64| {
+                let now = now_epoch_ms();
+                *last_ms = now;
+                let mut st = load_updater_state();
+                st.last_check_at_ms = now;
+                save_updater_state(&st);
+            };
 
             while !sd_slow.load(Ordering::Acquire) {
                 match req_rx.recv_timeout(Duration::from_millis(500)) {
@@ -1175,9 +1189,22 @@ fn spawn_background_workers(
                     }
                     Ok(BgRequest::CheckUpdate { manual }) => {
                         let status = check_for_update();
-                        last_update_check = Some(Instant::now());
+                        if matches!(status, UpdateStatus::Available { .. } | UpdateStatus::UpToDate) {
+                            consecutive_update_failures = 0;
+                            record_update_success(&mut last_update_success_ms);
+                            next_update_at = Instant::now() + Duration::from_secs(next_auto_update_delay_secs(0));
+                        }
                         let _ = ev_tx.send(BgEvent::UpdateCheckDone { manual, status });
                         wake_slow();
+                    }
+                    Ok(BgRequest::SystemResumed) => {
+                        let elapsed_wall_ms = now_epoch_ms().saturating_sub(last_update_success_ms);
+                        if last_update_success_ms == 0 || elapsed_wall_ms >= 2 * 3600 * 1000 {
+                            let soon = Instant::now() + Duration::from_secs(20);
+                            if soon < next_update_at {
+                                next_update_at = soon;
+                            }
+                        }
                     }
                     Ok(BgRequest::InstallUpdate { version, url, sha256, size }) => {
                         let ev_prog = ev_tx.clone();
@@ -1233,21 +1260,26 @@ fn spawn_background_workers(
                             wake_slow();
                         }
 
-                        // 后台自动版本检查（首次延迟 12 秒，之后每 6 小时；未配置更新源时零网络请求）
-                        let update_due = match last_update_check {
-                            None => started_at.elapsed() >= Duration::from_secs(12),
-                            Some(t) => t.elapsed() >= Duration::from_secs(6 * 3600),
-                        };
-                        if update_due {
-                            last_update_check = Some(Instant::now());
+                        // 后台自动版本检查（首次延迟 12 秒；断网按 1m/5m/15m 退避重试；成功后每 6 小时巡检；唤醒自动补检）
+                        if Instant::now() >= next_update_at {
                             let settings = load_updater_settings();
                             if settings.auto_check && settings.feed_url.is_some() {
                                 let status = check_for_update();
+                                if matches!(status, UpdateStatus::Error(_)) {
+                                    consecutive_update_failures = consecutive_update_failures.saturating_add(1);
+                                } else {
+                                    consecutive_update_failures = 0;
+                                    record_update_success(&mut last_update_success_ms);
+                                }
+                                let delay_secs = next_auto_update_delay_secs(consecutive_update_failures);
+                                next_update_at = Instant::now() + Duration::from_secs(delay_secs);
                                 let _ = ev_tx.send(BgEvent::UpdateCheckDone {
                                     manual: false,
                                     status,
                                 });
                                 wake_slow();
+                            } else {
+                                next_update_at = Instant::now() + Duration::from_secs(6 * 3600);
                             }
                         }
                     }
@@ -1370,8 +1402,6 @@ pub fn run_native_widget_loop(just_updated: bool) -> Result<(), String> {
             bumped_models: HashSet::new(),
             rank_ups: HashSet::new(),
             highlight_until: None,
-            prev_out_sample: None,
-            delta_speed_sample: None,
             demo_mode: DemoMode::None,
             syncing: true,
             loading: !has_initial,
@@ -1458,6 +1488,12 @@ unsafe extern "system" fn wnd_proc(
         WM_WAKE_EVENTS => {
             st.drain_bg_events();
             LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
+                let _ = st.bg_req_tx.send(BgRequest::SystemResumed);
+            }
+            LRESULT(1)
         }
         WM_TIMER => {
             match wparam.0 {
