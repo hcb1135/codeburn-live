@@ -1,6 +1,6 @@
 [package]
 name = "codeburn-native"
-version = "1.0.8"
+version = "1.0.9"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/hcb1135/codeburn-live"

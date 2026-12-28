@@ -335,6 +335,49 @@ export type LiveSessionInput = {
 }
 
 /// Pure core: liveness and parent/sub-agent folding, newest first.
+export function resolveLiveContextWindow(
+  model: string | null | undefined,
+  contextTokens: number | null | undefined,
+  explicitWindow?: number | null,
+): number | null {
+  if (typeof explicitWindow === 'number' && Number.isFinite(explicitWindow) && explicitWindow > 0) {
+    return explicitWindow
+  }
+  if (typeof contextTokens !== 'number' || !Number.isFinite(contextTokens) || contextTokens <= 0) {
+    return null
+  }
+  const m = (model ?? '').toLowerCase()
+  let inferred = 200_000
+  if (m.includes('gemini')) {
+    inferred = contextTokens > 1_050_000 ? 2_000_000 : 1_000_000
+  } else if (
+    m.includes('claude')
+    || m.includes('opus')
+    || m.includes('sonnet')
+    || m.includes('haiku')
+    || m.includes('fable')
+    || m.includes('mythos')
+  ) {
+    inferred = reportedContextWindow(m, contextTokens)
+  } else if (m.includes('deepseek')) {
+    inferred = (m.includes('flash') || m.includes('v4') || contextTokens > 135_000) ? 1_000_000 : 128_000
+  } else if (m.includes('glm-') || m.includes('glm4') || m.includes('glm5')) {
+    inferred = contextTokens > 210_000 ? 1_000_000 : 200_000
+  } else if (m.includes('gpt-6') || m.includes('gpt-5.4') || m.includes('gpt-5.5') || m.includes('gpt-5.6')) {
+    inferred = contextTokens > 280_000 ? 1_000_000 : 272_000
+  } else if (m.includes('gpt-5') || m.includes('o3') || m.includes('o4') || m.includes('codex')) {
+    inferred = contextTokens > 220_000 ? 1_000_000 : 200_000
+  } else if (m.includes('kimi') || m === 'k2' || m === 'k3' || m.startsWith('k2-') || m.startsWith('k3-')) {
+    inferred = contextTokens > 260_000 ? 1_000_000 : 256_000
+  }
+  if (contextTokens > inferred) {
+    if (contextTokens <= 200_000) return 200_000
+    if (contextTokens <= 1_000_000) return 1_000_000
+    return 2_000_000
+  }
+  return inferred
+}
+
 export function buildLiveSessions(
   inputs: LiveSessionInput[],
   nowMs: number,
@@ -662,6 +705,11 @@ export async function collectLiveSessionInputs(
     collectLiveCodexInputs(nowMs, windowMs),
     collectLiveZcodeInputs(nowMs, windowMs),
   ])
+  for (const d of dshInputs) {
+    if (d.contextWindow == null && d.contextTokens != null && d.contextTokens > 0) {
+      d.contextWindow = resolveLiveContextWindow(d.model, d.contextTokens)
+    }
+  }
   return [...inputs.values(), ...kimiInputs, ...dshInputs, ...antigravityInputs, ...codexInputs, ...zcodeInputs]
 }
 
@@ -870,7 +918,7 @@ async function collectLiveAntigravityInputs(
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       const line = lines[i]
       if (!line || !line.trim()) continue
-      let rec: { type?: unknown; created_at?: unknown; model?: unknown; input_tokens?: unknown; cache_read_tokens?: unknown; output_tokens?: unknown }
+      let rec: { type?: unknown; created_at?: unknown; model?: unknown; input_tokens?: unknown; cache_read_tokens?: unknown; cache_write_tokens?: unknown; output_tokens?: unknown }
       try {
         rec = JSON.parse(line) as typeof rec
       } catch {
@@ -884,8 +932,9 @@ async function collectLiveAntigravityInputs(
       if (contextTokens === null && typeof rec.input_tokens === 'number') {
         const inp = typeof rec.input_tokens === 'number' ? rec.input_tokens : 0
         const cache = typeof rec.cache_read_tokens === 'number' ? rec.cache_read_tokens : 0
+        const cacheW = typeof rec.cache_write_tokens === 'number' ? rec.cache_write_tokens : 0
         const out = typeof rec.output_tokens === 'number' ? rec.output_tokens : 0
-        if (inp + cache + out > 0) contextTokens = inp + cache + out
+        if (inp + cache + cacheW + out > 0) contextTokens = inp + cache + cacheW + out
       }
       if (transcriptTps === undefined && recType === 'PLANNER_RESPONSE' && typeof rec.output_tokens === 'number' && rec.output_tokens > 0 && Number.isFinite(createdMs)) {
         const endMs = nextStepMs !== null && nextStepMs > createdMs
@@ -927,7 +976,7 @@ async function collectLiveAntigravityInputs(
       branch: null,
       model,
       contextTokens,
-      contextWindow: null,
+      contextWindow: resolveLiveContextWindow(model, contextTokens),
       startedMs: s.birthtimeMs,
       lastActivityMs,
       subagentActivityMs: [],
@@ -941,6 +990,7 @@ async function collectLiveAntigravityInputs(
 export function parseCodexTail(tail: string): {
   model: string | null
   contextTokens: number | null
+  contextWindow: number | null
   tailTimestampMs: number
   latestEndMs: number
   tokensPerSecond?: number
@@ -948,6 +998,7 @@ export function parseCodexTail(tail: string): {
 } {
   let model: string | null = null
   let contextTokens: number | null = null
+  let contextWindow: number | null = null
   let tailTimestampMs = 0
   let latestOutTokens = 0
   let latestOutEndMs = 0
@@ -970,7 +1021,10 @@ export function parseCodexTail(tail: string): {
         role?: unknown
         model?: unknown
         usage?: { total_tokens?: unknown; output_tokens?: unknown }
-        info?: { last_token_usage?: { total_tokens?: unknown; output_tokens?: unknown } } | null
+        info?: {
+          model_context_window?: unknown
+          last_token_usage?: { total_tokens?: unknown; output_tokens?: unknown }
+        } | null
       }
     }
     try {
@@ -995,6 +1049,10 @@ export function parseCodexTail(tail: string): {
     if (contextTokens === null) {
       const tot = rec.payload?.info?.last_token_usage?.total_tokens ?? rec.payload?.usage?.total_tokens
       if (typeof tot === 'number') contextTokens = tot
+    }
+    if (contextWindow === null) {
+      const cw = rec.payload?.info?.model_context_window
+      if (typeof cw === 'number' && Number.isFinite(cw) && cw > 0) contextWindow = cw
     }
 
     const isBoundary = (ts: number, endMs: number): boolean => {
@@ -1032,7 +1090,7 @@ export function parseCodexTail(tail: string): {
       fallbackTcStartMs = parsedTs
     }
 
-    if (tailTimestampMs > 0 && model !== null && contextTokens !== null && (latestOutStartMs > 0 || (latestOutTokens === 0 && fallbackTcStartMs > 0))) break
+    if (tailTimestampMs > 0 && model !== null && contextTokens !== null && contextWindow !== null && (latestOutStartMs > 0 || (latestOutTokens === 0 && fallbackTcStartMs > 0))) break
   }
 
   const outTok = latestOutTokens > 0 ? latestOutTokens : fallbackTcOut
@@ -1042,7 +1100,7 @@ export function parseCodexTail(tail: string): {
     ? clampLiveTps(outTok, endMs - startMs)
     : undefined
 
-  return { model, contextTokens, tailTimestampMs, latestEndMs: endMs, tokensPerSecond, turnEnded }
+  return { model, contextTokens, contextWindow, tailTimestampMs, latestEndMs: endMs, tokensPerSecond, turnEnded }
 }
 
 async function collectLiveCodexInputs(
@@ -1125,7 +1183,7 @@ async function collectLiveCodexInputs(
       branch: null,
       model: parsed.model,
       contextTokens: parsed.contextTokens,
-      contextWindow: null,
+      contextWindow: resolveLiveContextWindow(parsed.model, parsed.contextTokens, parsed.contextWindow),
       startedMs: f.birthtimeMs,
       lastActivityMs,
       subagentActivityMs: [],
@@ -1207,10 +1265,12 @@ async function collectLiveZcodeInputs(
       const model = latestNonZero?.model_id || null
       let contextTokens: number | null = null
       if (latestNonZero) {
-        const inp = Math.max(latestNonZero.input_tokens ?? 0, latestNonZero.cache_read_input_tokens ?? 0)
-        const out = (latestNonZero.output_tokens ?? 0) + (latestNonZero.reasoning_tokens ?? 0)
+        // ZCode 按 OpenAI 风格把 cache_read 与 cache_creation 折叠在 input_tokens 内，不可重复叠加 cache_creation
+        const cr = latestNonZero.cache_read_input_tokens ?? 0
         const cw = latestNonZero.cache_creation_input_tokens ?? 0
-        if (inp + out + cw > 0) contextTokens = inp + out + cw
+        const promptTok = Math.max(latestNonZero.input_tokens ?? 0, cr + cw)
+        const gen = (latestNonZero.output_tokens ?? 0) + (latestNonZero.reasoning_tokens ?? 0)
+        if (promptTok + gen > 0) contextTokens = promptTok + gen
       }
       // 仅使用最新一条 model_usage 计算速率，且计入独立的 reasoning_tokens，避免借用历史旧行速率
       let tokensPerSecond: number | undefined
@@ -1230,7 +1290,7 @@ async function collectLiveZcodeInputs(
         branch: null,
         model,
         contextTokens,
-        contextWindow: null,
+        contextWindow: resolveLiveContextWindow(model, contextTokens),
         startedMs: s.time_created || lastActivityMs,
         lastActivityMs,
         subagentActivityMs: [],

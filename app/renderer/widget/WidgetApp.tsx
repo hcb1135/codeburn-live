@@ -155,6 +155,20 @@ function formatTokens(n: number): string {
   return String(Math.round(n))
 }
 
+function formatCtxCompact(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0'
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000
+    return Math.abs(m - Math.round(m)) < 0.05 ? `${Math.round(m)}M` : `${m.toFixed(1)}M`
+  }
+  if (n >= 100_000) return `${Math.round(n / 1_000)}K`
+  if (n >= 1_000) {
+    const k = n / 1_000
+    return Math.abs(k - Math.round(k)) < 0.05 ? `${Math.round(k)}K` : `${k.toFixed(1)}K`
+  }
+  return String(Math.round(n))
+}
+
 function modelTotalTokens(m: TopModel): number {
   return (m.inputTokens ?? 0) + (m.outputTokens ?? 0) + (m.cacheReadTokens ?? 0) + (m.cacheWriteTokens ?? 0)
 }
@@ -975,8 +989,10 @@ export function WidgetApp() {
                       </span>
 
                       {ctxPct !== null && (
-                        <span className="ctx-wrap" title={`上下文 ${formatTokens(session.contextTokens ?? 0)} / ${formatTokens(session.contextWindow ?? 0)}`}>
-                          <span>Ctx</span>
+                        <span className={`ctx-wrap${ctxPct >= 85 ? ' high' : ''}`} title={`上下文 ${formatTokens(session.contextTokens ?? 0)} / ${formatTokens(session.contextWindow ?? 0)} (${ctxPct}%)`}>
+                          <span className="ctx-ratio">
+                            Ctx {formatCtxCompact(session.contextTokens ?? 0)}/{formatCtxCompact(session.contextWindow ?? 0)}
+                          </span>
                           <span className="ctx-bar">
                             <span className="ctx-fill" style={{ width: `${ctxPct}%` }} />
                           </span>

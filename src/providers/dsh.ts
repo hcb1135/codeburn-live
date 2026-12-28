@@ -138,7 +138,9 @@ type DshEvent = {
     // `user/message` carries the message author: a real prompt is
     // `{ kind: 'user' }`, agent-injected context is `{ kind: 'plugin' }`.
     source?: { kind?: string }
-    header?: { config?: { model?: string; provider?: string } }
+    header?: { config?: { model?: string; provider?: string; contextWindow?: number } }
+    contextWindow?: number
+    maxTokens?: number
     provider?: string
     model?: string
     inherited?: boolean
@@ -947,6 +949,7 @@ export async function collectLiveDshInputs(
     let model: string | null = headerModel
     let modelFromEvent = false
     let contextTokens: number | null = null
+    let contextWindow: number | null = null
     let tokensPerSecond: number | undefined
     let lastSubstantiveMs = 0
     let hasSubstantiveActivity = false
@@ -1007,6 +1010,10 @@ export async function collectLiveDshInputs(
         if (typeof msgModel === 'string' && msgModel) { model = msgModel; modelFromEvent = true }
         else if (typeof ctxModel === 'string' && ctxModel) { model = ctxModel; modelFromEvent = true }
       }
+      if (contextWindow === null) {
+        const cw = ev.data?.contextWindow ?? ev.data?.maxTokens ?? ev.data?.header?.config?.contextWindow
+        if (typeof cw === 'number' && Number.isFinite(cw) && cw > 0) contextWindow = cw
+      }
       if (contextTokens === null && usage) {
         const total = numberOrZero(usage.inputTokens) + numberOrZero(usage.cacheReadTokens) + numberOrZero(usage.cacheWriteTokens) + numberOrZero(usage.outputTokens)
         if (total > 0) contextTokens = total
@@ -1033,6 +1040,15 @@ export async function collectLiveDshInputs(
     if (lastSubstantiveMs > 0 && nowMs - lastSubstantiveMs > windowMs) return
     const effectiveLastActivityMs = lastSubstantiveMs > 0 ? lastSubstantiveMs : c.mtimeMs
 
+    const resolvedWindow = contextWindow ?? (() => {
+      if (contextTokens === null || contextTokens <= 0) return null
+      const lower = (model ?? '').toLowerCase()
+      if (lower.includes('deepseek')) {
+        return (lower.includes('flash') || lower.includes('v4') || contextTokens > 135_000) ? 1_000_000 : 128_000
+      }
+      return contextTokens > 200_000 ? 1_000_000 : 200_000
+    })()
+
     inputs.push({
       id: sessionId,
       provider: 'dsh',
@@ -1040,7 +1056,7 @@ export async function collectLiveDshInputs(
       branch: null,
       model: model ? getShortModelName(model) : null,
       contextTokens,
-      contextWindow: null,
+      contextWindow: resolvedWindow,
       startedMs,
       lastActivityMs: effectiveLastActivityMs,
       subagentActivityMs: [],

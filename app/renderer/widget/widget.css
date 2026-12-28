@@ -602,8 +602,13 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+.ctx-ratio {
+  font-size: 10px;
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+}
+
 .ctx-bar {
-  width: 44px;
+  width: 34px;
   height: 4px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.12);
@@ -615,6 +620,14 @@ body,
   border-radius: 999px;
   background: linear-gradient(90deg, #06b6d4, #6366f1);
   transition: width 0.35s ease;
+}
+
+.ctx-wrap.high {
+  color: #fdba74;
+}
+
+.ctx-wrap.high .ctx-fill {
+  background: linear-gradient(90deg, #f59e0b, #f43f5e);
 }
 
 .empty-card {

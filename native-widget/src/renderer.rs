@@ -1449,13 +1449,47 @@ impl NativeRenderer {
                             sess.project.clone()
                         },
                     };
-                    let ctx_pct = match (sess.context_tokens, sess.context_window) {
+                    let ctx_info = match (sess.context_tokens, sess.context_window) {
                         (Some(ct), Some(cw)) if cw > 0 => {
-                            Some(((ct as f64 / cw as f64) * 100.0).round().clamp(0.0, 100.0) as u32)
+                            let pct = ((ct as f64 / cw as f64) * 100.0).round().clamp(0.0, 100.0) as u32;
+                            Some((ct, cw, pct))
                         }
                         _ => None,
                     };
-                    let right_reserve = if ctx_pct.is_some() { 112.0 } else { 10.0 };
+                    let fmt_ctx_compact = |n: u64| -> String {
+                        if n >= 1_000_000 {
+                            let m = n as f64 / 1_000_000.0;
+                            if (m - m.round()).abs() < 0.05 {
+                                format!("{}M", m.round() as u64)
+                            } else {
+                                format!("{m:.1}M")
+                            }
+                        } else if n >= 100_000 {
+                            format!("{}K", ((n as f64) / 1_000.0).round() as u64)
+                        } else if n >= 1_000 {
+                            let k = n as f64 / 1_000.0;
+                            if (k - k.round()).abs() < 0.05 {
+                                format!("{}K", k.round() as u64)
+                            } else {
+                                format!("{k:.1}K")
+                            }
+                        } else {
+                            n.to_string()
+                        }
+                    };
+                    let ctx_layout = ctx_info.map(|(ct, cw, pct)| {
+                        let ratio = format!("Ctx {}/{}", fmt_ctx_compact(ct), fmt_ctx_compact(cw));
+                        let pct_s = format!("{pct}%");
+                        let ratio_w = self.measure_text_width(&ratio, &self.formats.mono_med_10);
+                        let pct_w = self.measure_text_width(&pct_s, &self.formats.ui_med_105).max(24.0);
+                        let bar_w = 34.0_f32;
+                        let total_w = ratio_w + 5.0 + bar_w + 5.0 + pct_w;
+                        (ratio, ratio_w, pct_s, pct_w, bar_w, total_w, pct)
+                    });
+                    let right_reserve = ctx_layout
+                        .as_ref()
+                        .map(|(_, _, _, _, _, total_w, _)| total_w + 16.0)
+                        .unwrap_or(10.0);
                     draw_text(
                         rt,
                         &proj_str,
@@ -1468,29 +1502,36 @@ impl NativeRenderer {
                         },
                         &text_muted,
                     );
-                    if let Some(pct) = ctx_pct {
-                        let cx_start = cr.x + cr.w - 110.0;
+                    if let Some((ratio, ratio_w, pct_s, pct_w, bar_w, _, pct)) = ctx_layout {
+                        let pct_x = cr.x + cr.w - 10.0 - pct_w;
+                        let bar_x = pct_x - 5.0 - bar_w;
+                        let ratio_x = bar_x - 5.0 - ratio_w;
                         draw_text(
                             rt,
-                            "Ctx",
-                            &self.formats.ui_med_105,
-                            RectF { x: cx_start, y: cr.y + 31.0, w: 22.0, h: 16.0 },
+                            &ratio,
+                            &self.formats.mono_med_10,
+                            RectF { x: ratio_x, y: cr.y + 31.5, w: ratio_w + 2.0, h: 15.0 },
                             &text_muted,
                         );
-                        let bar_r = RectF { x: cx_start + 24.0, y: cr.y + 37.0, w: 42.0, h: 4.0 };
+                        let bar_r = RectF { x: bar_x, y: cr.y + 37.0, w: bar_w, h: 4.0 };
                         let track_b = solid(rt, 255, 255, 255, 0.12 * op)?;
                         rt.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT { rect: bar_r.to_d2d(), radiusX: 2.0, radiusY: 2.0 },
                             &track_b,
                         );
                         let fill_w = (bar_r.w * pct as f32 / 100.0).max(2.0);
+                        let grad_stops = if pct >= 85 {
+                            [(0.0, rgba(245, 158, 11, op)), (1.0, rgba(244, 63, 94, op))]
+                        } else {
+                            [(0.0, rgba(6, 182, 212, op)), (1.0, rgba(99, 102, 241, op))]
+                        };
                         if let Ok(fb) = linear_brush(
                             rt,
                             bar_r.x,
                             bar_r.y,
                             bar_r.x + bar_r.w,
                             bar_r.y,
-                            &[(0.0, rgba(6, 182, 212, op)), (1.0, rgba(99, 102, 241, op))],
+                            &grad_stops,
                         ) {
                             rt.FillRoundedRectangle(
                                 &D2D1_ROUNDED_RECT {
@@ -1501,12 +1542,17 @@ impl NativeRenderer {
                                 &fb,
                             );
                         }
+                        let pct_brush = if pct >= 85 {
+                            solid(rt, 253, 186, 116, op)?
+                        } else {
+                            text_muted.clone()
+                        };
                         draw_text_aligned(
                             rt,
-                            &format!("{pct}%"),
+                            &pct_s,
                             &self.formats.ui_med_105,
-                            RectF { x: cx_start + 68.0, y: cr.y + 31.0, w: 34.0, h: 16.0 },
-                            &text_muted,
+                            RectF { x: pct_x, y: cr.y + 31.0, w: pct_w, h: 16.0 },
+                            &pct_brush,
                             DWRITE_TEXT_ALIGNMENT_TRAILING,
                         );
                     }

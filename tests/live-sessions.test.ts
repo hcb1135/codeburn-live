@@ -11,6 +11,7 @@ import {
   collectLiveSessionInputs,
   filterExitedProviderSessions,
   parseCodexTail,
+  resolveLiveContextWindow,
   scanTranscript,
   type LiveSessionInput,
 } from '../src/live-sessions.js'
@@ -383,14 +384,25 @@ describe('buildLiveSessions real-time token speed rollup', () => {
       JSON.stringify({ timestamp: '2026-12-28T03:16:47.674Z', type: 'event_msg', payload: { type: 'item_completed' } }),
       JSON.stringify({ timestamp: '2026-12-28T03:16:47.678Z', type: 'response_item', payload: { type: 'message', role: 'assistant' } }),
       JSON.stringify({ timestamp: '2026-12-28T03:16:47.680Z', type: 'token_usage_record', payload: { model: 'gpt-6.3-astra', usage: { output_tokens: 204, total_tokens: 54897 } } }),
-      JSON.stringify({ timestamp: '2026-12-28T03:16:47.681Z', type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { output_tokens: 204, total_tokens: 54897 } } } }),
+      JSON.stringify({ timestamp: '2026-12-28T03:16:47.681Z', type: 'event_msg', payload: { type: 'token_count', info: { model_context_window: 258400, last_token_usage: { output_tokens: 204, total_tokens: 54897 } } } }),
       JSON.stringify({ timestamp: '2026-12-28T03:16:47.707Z', type: 'event_msg', payload: { type: 'task_complete' } }),
     ].join('\n')
     const parsed = parseCodexTail(tail)
     expect(parsed.turnEnded).toBe(true)
     expect(parsed.model).toBe('gpt-6.3-astra')
+    expect(parsed.contextWindow).toBe(258400)
     expect(parsed.tokensPerSecond).toBeGreaterThan(30)
     expect(parsed.tokensPerSecond).toBeLessThan(33)
+  })
+
+  it('resolves accurate live context windows across DeepSeek V4/Flash, GLM-5, Codex and Gemini', () => {
+    expect(resolveLiveContextWindow('gpt-6.3-astra', 78_712, 258_400)).toBe(258_400)
+    expect(resolveLiveContextWindow('deepseek-flash', 492_872)).toBe(1_000_000)
+    expect(resolveLiveContextWindow('deepseek-v4.1-flash', 121_353)).toBe(1_000_000)
+    expect(resolveLiveContextWindow('deepseek-chat', 60_000)).toBe(128_000)
+    expect(resolveLiveContextWindow('GLM-5.4', 58_250)).toBe(200_000)
+    expect(resolveLiveContextWindow('GLM-5.4', 250_000)).toBe(1_000_000)
+    expect(resolveLiveContextWindow('gemini-4-neon-xhigh', 392_871)).toBe(1_000_000)
   })
 
   it('uses full turn duration for multi-chunk Claude assistant messages with same id', async () => {
@@ -438,6 +450,7 @@ describe('buildLiveSessions real-time token speed rollup', () => {
     const inputs = await collectLiveDshInputs(NOW, LIVE_WINDOW_SECONDS * 1000, root)
     expect(inputs.map(i => i.id)).toEqual(['real'])
     expect(inputs[0]!.tokensPerSecond).toBeCloseTo(100.0, 1)
+    expect(inputs[0]!.contextWindow).toBe(1_000_000)
     expect(inputs[0]!.lastActivityMs).toBe(NOW - 3900)
     expect(inputs[0]!.turnEnded).toBe(true)
 

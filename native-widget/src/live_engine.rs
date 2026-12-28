@@ -100,24 +100,63 @@ fn path_basename(p: &str) -> String {
 }
 
 fn reported_context_window(model: &str, context_tokens: u64) -> Option<u64> {
+    if context_tokens == 0 {
+        return None;
+    }
     let m = model.to_lowercase();
-    if m.contains("gemini") {
-        return Some(1_000_000);
-    }
-    if m.contains("claude") {
-        return Some(if context_tokens > 220_000 { 1_000_000 } else { 200_000 });
-    }
-    if m.contains("gpt-5") || m.contains("o3") || m.contains("o4") || m.contains("codex") {
-        return Some(200_000);
-    }
-    if m.contains("deepseek") {
-        return Some(128_000);
-    }
-    if context_tokens > 0 {
-        Some(200_000)
+    let inferred = if m.contains("gemini") {
+        if context_tokens > 1_050_000 { 2_000_000 } else { 1_000_000 }
+    } else if m.contains("claude")
+        || m.contains("opus")
+        || m.contains("sonnet")
+        || m.contains("haiku")
+        || m.contains("fable")
+        || m.contains("mythos")
+    {
+        let is_1m = m.contains("opus-4-8")
+            || m.contains("fable-5")
+            || m.contains("mythos-5")
+            || m.contains("[1m]");
+        if is_1m || context_tokens > 220_000 {
+            1_000_000
+        } else {
+            200_000
+        }
+    } else if m.contains("deepseek") {
+        // DeepSeek V4 / Flash 系列为 1M 上下文；老款 V3/chat/reasoner 为 128K
+        if m.contains("flash") || m.contains("v4") || context_tokens > 135_000 {
+            1_000_000
+        } else {
+            128_000
+        }
+    } else if m.contains("glm-") || m.contains("glm4") || m.contains("glm5") {
+        if context_tokens > 210_000 { 1_000_000 } else { 200_000 }
+    } else if m.contains("gpt-6")
+        || m.contains("gpt-5.4")
+        || m.contains("gpt-5.5")
+        || m.contains("gpt-5.6")
+    {
+        if context_tokens > 280_000 { 1_000_000 } else { 272_000 }
+    } else if m.contains("gpt-5") || m.contains("o3") || m.contains("o4") || m.contains("codex") {
+        if context_tokens > 220_000 { 1_000_000 } else { 200_000 }
+    } else if m.contains("kimi") || m == "k2" || m == "k3" || m.starts_with("k2-") || m.starts_with("k3-") {
+        if context_tokens > 260_000 { 1_000_000 } else { 256_000 }
     } else {
-        None
-    }
+        200_000
+    };
+    // 通用安全护栏：推测分母绝不小于实测 context_tokens，避免硬截断成假 100%
+    let safe_window = if context_tokens > inferred {
+        if context_tokens <= 200_000 {
+            200_000
+        } else if context_tokens <= 1_000_000 {
+            1_000_000
+        } else {
+            2_000_000
+        }
+    } else {
+        inferred
+    };
+    Some(safe_window)
 }
 
 /// 轻量模型显示名规范化（与 src/models.ts 本地定制映射对齐）
@@ -648,9 +687,10 @@ impl NativeLiveEngine {
                     if context_tokens.is_none() {
                         if let Some(inp) = rec.get("input_tokens").and_then(|v| v.as_u64()) {
                             let cache = rec.get("cache_read_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let cache_w = rec.get("cache_write_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                             let out_t = rec.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            if inp + cache + out_t > 0 {
-                                context_tokens = Some(inp + cache + out_t);
+                            if inp + cache + cache_w + out_t > 0 {
+                                context_tokens = Some(inp + cache + cache_w + out_t);
                             }
                         }
                     }
@@ -938,10 +978,12 @@ impl NativeLiveEngine {
                     }
                 }
 
-                let context_window = match (&parsed.model, parsed.context_tokens) {
-                    (Some(m), Some(ctx)) => reported_context_window(m, ctx),
-                    _ => None,
-                };
+                let context_window = parsed.context_window.or_else(|| {
+                    match (&parsed.model, parsed.context_tokens) {
+                        (Some(m), Some(ctx)) => reported_context_window(m, ctx),
+                        _ => None,
+                    }
+                });
 
                 out.push(LiveInput {
                     id,
@@ -1021,10 +1063,12 @@ impl NativeLiveEngine {
                 ) else {
                     continue;
                 };
-                input.context_window = match (&input.model, input.context_tokens) {
-                    (Some(m), Some(ctx)) => reported_context_window(m, ctx),
-                    _ => None,
-                };
+                if input.context_window.is_none() {
+                    input.context_window = match (&input.model, input.context_tokens) {
+                        (Some(m), Some(ctx)) => reported_context_window(m, ctx),
+                        _ => None,
+                    };
+                }
                 out.push(input);
             }
         }
@@ -1223,10 +1267,16 @@ impl NativeLiveEngine {
             }
             let (model, context_tokens) = if let Some(r) = latest_nz {
                 let m = if r.0.is_empty() { None } else { Some(normalize_display_model(&r.0)) };
-                let tot = r.1.max(r.4) + r.2 + r.3 + r.5;
+                // ZCode 按 OpenAI 风格把 cache_read 与 cache_creation 折叠在 input_tokens 内，不可重复叠加 cache_creation
+                let prompt_tok = r.1.max(r.4.saturating_add(r.5));
+                let tot = prompt_tok.saturating_add(r.2).saturating_add(r.3);
                 (m, if tot > 0 { Some(tot) } else { None })
             } else {
                 (None, None)
+            };
+            let context_window = match (&model, context_tokens) {
+                (Some(m), Some(ctx)) => reported_context_window(m, ctx),
+                _ => None,
             };
             // 仅使用最新一条 model_usage 算实时速率，包含 reasoning_tokens，绝不借用更早已完成行的旧速率
             let tps = if let Some(r) = latest_any {
@@ -1253,7 +1303,7 @@ impl NativeLiveEngine {
                 branch: None,
                 model,
                 context_tokens,
-                context_window: None,
+                context_window,
                 started_ms: if time_created > 0 { time_created } else { last_activity_ms },
                 last_activity_ms,
                 subagent_activity_ms: Vec::new(),
@@ -1318,6 +1368,7 @@ fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
 struct CodexTailInfo {
     model: Option<String>,
     context_tokens: Option<u64>,
+    context_window: Option<u64>,
     tail_ts_ms: i64,
     latest_end_ms: i64,
     tps: Option<f64>,
@@ -1372,6 +1423,15 @@ fn parse_codex_tail(tail: &str) -> CodexTailInfo {
                 .and_then(|v| v.as_u64())
             {
                 info.context_tokens = Some(tot);
+            }
+        }
+        if info.context_window.is_none() {
+            if let Some(cw) = rec
+                .pointer("/payload/info/model_context_window")
+                .and_then(|v| v.as_u64())
+                .filter(|&w| w > 0)
+            {
+                info.context_window = Some(cw);
             }
         }
 
@@ -1449,6 +1509,7 @@ fn parse_codex_tail(tail: &str) -> CodexTailInfo {
         if info.tail_ts_ms > 0
             && info.model.is_some()
             && info.context_tokens.is_some()
+            && info.context_window.is_some()
             && (latest_start_ms > 0 || (latest_out == 0 && fallback_tc_start_ms > 0))
         {
             break;
@@ -1661,6 +1722,7 @@ fn parse_dsh_live_lines(
     let mut model = header_model.clone();
     let mut model_from_event = false;
     let mut context_tokens: Option<u64> = None;
+    let mut context_window: Option<u64> = None;
     let mut tps: Option<f64> = None;
     let mut last_substantive_ms: i64 = 0;
     let mut has_substantive_activity = false;
@@ -1726,6 +1788,17 @@ fn parse_dsh_live_lines(
                 model_from_event = true;
             }
         }
+        if context_window.is_none() {
+            if let Some(cw) = ev
+                .pointer("/data/contextWindow")
+                .or_else(|| ev.pointer("/data/maxTokens"))
+                .or_else(|| ev.pointer("/data/header/config/contextWindow"))
+                .and_then(|v| v.as_u64())
+                .filter(|&w| w > 0)
+            {
+                context_window = Some(cw);
+            }
+        }
         if context_tokens.is_none() {
             if let Some(u) = usage {
                 let tot = u.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0)
@@ -1787,7 +1860,7 @@ fn parse_dsh_live_lines(
         branch: None,
         model,
         context_tokens,
-        context_window: None,
+        context_window,
         started_ms,
         last_activity_ms: effective_ms,
         subagent_activity_ms: Vec::new(),
@@ -2232,5 +2305,26 @@ mod tests {
         let empty_procs = HashSet::new();
         filter_exited_provider_sessions(&mut list, &empty_procs, now);
         assert!(list.is_empty());
+    }
+
+    #[test]
+    fn resolves_accurate_context_windows_for_codex_dsh_and_glm() {
+        // Codex 日志自带 model_context_window 时直接使用权威值（258400，而非瞎猜 200000）
+        let codex_tail = [
+            r#"{"timestamp":"2026-12-28T03:16:47.680Z","type":"token_usage_record","payload":{"model":"gpt-6.3-astra","usage":{"output_tokens":204,"total_tokens":78712}}}"#,
+            r#"{"timestamp":"2026-12-28T03:16:47.681Z","type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":258400,"last_token_usage":{"output_tokens":204,"total_tokens":78712}}}}"#,
+        ]
+        .join("\n");
+        let parsed = parse_codex_tail(&codex_tail);
+        assert_eq!(parsed.context_tokens, Some(78712));
+        assert_eq!(parsed.context_window, Some(258400));
+
+        // DeepSeek V4 / Flash 系列按 1M 窗口计算（492K 约 49%，不再按 128K 截断成 100%）
+        assert_eq!(reported_context_window("deepseek-flash", 492_872), Some(1_000_000));
+        assert_eq!(reported_context_window("deepseek-v4.1-flash", 121_353), Some(1_000_000));
+        assert_eq!(reported_context_window("deepseek-chat", 60_000), Some(128_000));
+        // GLM-5.4 默认 200K，超出时自动上浮防止假 100%
+        assert_eq!(reported_context_window("GLM-5.4", 58_250), Some(200_000));
+        assert_eq!(reported_context_window("GLM-5.4", 260_000), Some(1_000_000));
     }
 }
