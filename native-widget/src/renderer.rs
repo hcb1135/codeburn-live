@@ -186,7 +186,8 @@ pub struct RenderInput<'a> {
     pub overview: &'a OverviewSnapshot,
     pub live_sessions: &'a [LiveSession],
     pub active_providers: &'a [String],
-    pub carousel_idx: usize,
+    /// 连续 3D 轮播相位（浮点槽位索引，由弹簧物理平滑驱动）
+    pub carousel_pos: f32,
     pub effective_tps: f64,
     pub is_demo_speed: bool,
     pub generating_count: usize,
@@ -784,7 +785,7 @@ impl NativeRenderer {
                 );
             }
 
-            // 2. Harness 图标层叠舞台（y=52，镜像原版 iOS 横向堆叠卡片）
+            // 2. Harness 图标 3D 环绕轮播舞台（y=52，卡片始终正对用户：近大远小等比缩放 + 低层级压暗 + 前景玻璃高光）
             let stage_cy = card.y + 52.0;
             if input.active_providers.is_empty() {
                 let muted = solid(rt, 165, 184, 212, 0.72 * op)?;
@@ -814,67 +815,100 @@ impl NativeRenderer {
                 );
             } else {
                 let total = input.active_providers.len();
-                let mut draw_order: Vec<(usize, usize)> = Vec::new();
-                for offset in (0..total.min(3)).rev() {
-                    let idx = (input.carousel_idx + offset) % total;
-                    draw_order.push((offset, idx));
-                }
-                for (offset, idx) in draw_order {
-                    let provider = &input.active_providers[idx];
-                    let (dx, scale, alpha) = match offset {
-                        0 => (if total == 1 { 0.0 } else { -4.0 }, 1.0, 1.0),
-                        1 => (6.0, 0.84, 0.88),
-                        _ => (11.5, 0.72, 0.68),
-                    };
-                    let sz = 21.0 * scale;
-                    let ix = cx + dx - sz * 0.5;
-                    let iy = stage_cy - sz * 0.5;
-                    let ir = RectF { x: ix, y: iy, w: sz, h: sz };
-                    if let Some(bmp) = self.icons.get_or_load(provider, &self.wic, rt) {
-                        let rr = D2D1_ROUNDED_RECT {
-                            rect: ir.to_d2d(),
-                            radiusX: 5.5 * scale,
-                            radiusY: 5.5 * scale,
-                        };
-                        if let Ok(mask) = self.d2d.CreateRoundedRectangleGeometry(&rr) {
-                            let mut lp = D2D1_LAYER_PARAMETERS {
-                                contentBounds: ir.to_d2d(),
-                                geometricMask: ManuallyDrop::new(Some(mask.into())),
-                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                maskTransform: Matrix3x2::identity(),
-                                opacity: alpha * op,
-                                opacityBrush: ManuallyDrop::new(None),
-                                layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                            };
-                            rt.PushLayer(&lp, None);
-                            ManuallyDrop::drop(&mut lp.geometricMask);
-                            rt.DrawBitmap(
-                                bmp,
-                                Some(&ir.to_d2d()),
-                                1.0,
-                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                                None,
-                            );
-                            rt.PopLayer();
-                        }
-                    } else {
-                        let chip_bg = solid(rt, 18, 36, 66, 0.9 * alpha * op)?;
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: ir.to_d2d(),
-                                radiusX: 5.5,
-                                radiusY: 5.5,
-                            },
-                            &chip_bg,
-                        );
-                        let txt_b = solid(rt, 186, 230, 253, alpha * op)?;
-                        let abbr: String = format_provider_name(provider)
-                            .chars()
-                            .take(2)
-                            .collect::<String>()
-                            .to_uppercase();
-                        draw_text(rt, &abbr, &self.formats.pill_val_95, ir, &txt_b);
+
+                // 计算全部活跃 Harness 的 3D 环绕投影槽位，并按 depth 由远到近排序（画家算法）
+                let mut slots: Vec<(usize, CarouselSlot3D)> = (0..total)
+                    .map(|idx| (idx, compute_carousel_3d_slot(idx, input.carousel_pos, total)))
+                    .collect();
+                slots.sort_by(|a, b| a.1.depth.total_cmp(&b.1.depth));
+
+                let mut prev_xform = Matrix3x2::identity();
+                rt.GetTransform(&mut prev_xform);
+
+                let half = 10.5_f32;
+                let local_rect = RectF { x: -half, y: -half, w: 21.0, h: 21.0 };
+                let local_bounds = D2D_RECT_F {
+                    left: -half - 1.0,
+                    top: -half - 1.0,
+                    right: half + 1.0,
+                    bottom: half + 1.0,
+                };
+                let local_rr = D2D1_ROUNDED_RECT {
+                    rect: local_rect.to_d2d(),
+                    radiusX: 5.5,
+                    radiusY: 5.5,
+                };
+
+                for (idx, slot) in slots {
+                    if slot.alpha * op <= 0.02 {
+                        continue;
                     }
+                    let provider = &input.active_providers[idx];
+                    let local_xform = Matrix3x2 {
+                        M11: slot.scale,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: slot.scale,
+                        M31: cx + slot.dx,
+                        M32: stage_cy + slot.dy,
+                    };
+                    let combined = local_xform * prev_xform;
+                    rt.SetTransform(&combined);
+
+                    let draw_res: windows::core::Result<()> = (|| {
+                        if let Some(bmp) = self.icons.get_or_load(provider, &self.wic, rt) {
+                            if let Ok(mask) = self.d2d.CreateRoundedRectangleGeometry(&local_rr) {
+                                let mut lp = D2D1_LAYER_PARAMETERS {
+                                    contentBounds: local_bounds,
+                                    geometricMask: ManuallyDrop::new(Some(mask.into())),
+                                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                    maskTransform: Matrix3x2::identity(),
+                                    opacity: slot.alpha * op,
+                                    opacityBrush: ManuallyDrop::new(None),
+                                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                                };
+                                rt.PushLayer(&lp, None);
+                                ManuallyDrop::drop(&mut lp.geometricMask);
+                                rt.DrawBitmap(
+                                    bmp,
+                                    Some(&local_rect.to_d2d()),
+                                    1.0,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                );
+                                // 3D 圆柱背光暗面遮罩：越靠侧/后方越压暗，滚回正前自然提亮
+                                if slot.shade > 0.01 {
+                                    let shade_b = solid(rt, 4, 9, 20, slot.shade)?;
+                                    rt.FillRectangle(&local_rect.to_d2d(), &shade_b);
+                                }
+                                rt.PopLayer();
+                            }
+                        } else {
+                            let chip_bg = solid(rt, 18, 36, 66, 0.92 * slot.alpha * op)?;
+                            rt.FillRoundedRectangle(&local_rr, &chip_bg);
+                            let txt_b = solid(rt, 186, 230, 253, slot.alpha * op)?;
+                            let abbr: String = format_provider_name(provider)
+                                .chars()
+                                .take(2)
+                                .collect::<String>()
+                                .to_uppercase();
+                            draw_text(rt, &abbr, &self.formats.pill_val_95, local_rect, &txt_b);
+                            if slot.shade > 0.01 {
+                                let shade_b = solid(rt, 4, 9, 20, slot.shade * slot.alpha * op)?;
+                                rt.FillRoundedRectangle(&local_rr, &shade_b);
+                            }
+                        }
+
+                        // 正前方微弱玻璃高光描边，突出聚焦层级
+                        if slot.rim_alpha > 0.01 {
+                            let rim_b = solid(rt, 224, 242, 254, slot.rim_alpha * op)?;
+                            rt.DrawRoundedRectangle(&local_rr, &rim_b, 0.75, None);
+                        }
+                        Ok(())
+                    })();
+
+                    rt.SetTransform(&prev_xform);
+                    draw_res?;
                 }
             }
 
@@ -2957,7 +2991,7 @@ pub fn render_verification_screenshots(
         }
     }
     for fallback in ["antigravity", "dsh", "claude"] {
-        if active_providers.len() >= 2 {
+        if active_providers.len() >= 3 {
             break;
         }
         if !active_providers.iter().any(|p| p == fallback) {
@@ -3039,17 +3073,18 @@ pub fn render_verification_screenshots(
     let mut buf = Vec::new();
     let mut saved = Vec::new();
 
-    let cases: &[(&str, bool, f64, f32, OpenDropdown, HitAction, bool)] = &[
-        ("01_pill_idle.png", false, 0.0, 0.0, OpenDropdown::None, HitAction::None, false),
-        ("02_pill_90tps.png", false, 90.0, 0.96, OpenDropdown::None, HitAction::None, false),
-        ("03_pill_680tps_lightning.png", false, 680.0, 0.22, OpenDropdown::None, HitAction::None, false),
-        ("04_panel_90tps.png", true, 90.0, 0.14, OpenDropdown::None, HitAction::None, false),
-        ("05_panel_680tps_lightning.png", true, 680.0, 0.35, OpenDropdown::None, HitAction::None, false),
+    let cases: &[(&str, bool, f64, f32, f32, OpenDropdown, HitAction, bool)] = &[
+        ("01_pill_idle.png", false, 0.0, 0.0, 0.0, OpenDropdown::None, HitAction::None, false),
+        ("02_pill_90tps.png", false, 90.0, 0.96, 0.35, OpenDropdown::None, HitAction::None, false),
+        ("03_pill_680tps_lightning.png", false, 680.0, 0.22, 0.0, OpenDropdown::None, HitAction::None, false),
+        ("04_panel_90tps.png", true, 90.0, 0.14, 0.0, OpenDropdown::None, HitAction::None, false),
+        ("05_panel_680tps_lightning.png", true, 680.0, 0.35, 0.0, OpenDropdown::None, HitAction::None, false),
         (
             "06_panel_dropdown_open.png",
             true,
             90.0,
             0.14,
+            0.0,
             OpenDropdown::Cadence,
             HitAction::DropdownItem(1),
             false,
@@ -3059,13 +3094,14 @@ pub fn render_verification_screenshots(
             true,
             90.0,
             0.14,
+            0.0,
             OpenDropdown::None,
             HitAction::None,
             true,
         ),
     ];
 
-    for &(fname, expanded, tps, phase, open_dropdown, hovered_action, show_update) in cases {
+    for &(fname, expanded, tps, phase, carousel_pos, open_dropdown, hovered_action, show_update) in cases {
         let (sw, sh, cr) = if expanded {
             (PANEL_W, PANEL_H, PANEL_RADIUS)
         } else {
@@ -3102,7 +3138,7 @@ pub fn render_verification_screenshots(
             overview: &effective_overview,
             live_sessions: &sample_sessions,
             active_providers: &active_providers,
-            carousel_idx: 0,
+            carousel_pos,
             effective_tps: tps,
             is_demo_speed: tps > 0.0,
             generating_count: if tps > 0.0 { 1 } else { 0 },
@@ -3130,6 +3166,80 @@ pub fn render_verification_screenshots(
     Ok(saved)
 }
 
+/// 胶囊体 Harness 3D 环绕轮播的单个槽位投影结果（卡片始终正对用户，仅近大远小与层级压暗）
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CarouselSlot3D {
+    pub dx: f32,
+    pub dy: f32,
+    pub scale: f32,
+    pub depth: f32,
+    pub alpha: f32,
+    pub shade: f32,
+    pub rim_alpha: f32,
+}
+
+/// 将第 `idx` 个活跃 Harness 映射到 3D 轨道环绕槽位：卡片保持 1:1 正面朝向用户，
+/// 通过近大远小等比缩放、纵深压暗与绘制层级传达立体景深，并在 `±total/2` 接缝处连续无跳变。
+pub(crate) fn compute_carousel_3d_slot(
+    idx: usize,
+    carousel_pos: f32,
+    total: usize,
+) -> CarouselSlot3D {
+    if total <= 1 {
+        return CarouselSlot3D {
+            dx: 0.0,
+            dy: 0.0,
+            scale: 1.0,
+            depth: 1.0,
+            alpha: 1.0,
+            shade: 0.0,
+            rim_alpha: 0.24,
+        };
+    }
+
+    let n = total as f32;
+    let mut rel = (idx as f32 - carousel_pos).rem_euclid(n);
+    if rel >= n * 0.5 {
+        rel -= n;
+    }
+    let theta = (rel / n) * std::f32::consts::TAU;
+    let sin_t = theta.sin();
+    let cos_t = theta.cos();
+    let depth = (cos_t + 1.0) * 0.5;
+    let back = 1.0 - depth;
+
+    // N=2 叠加仅依赖 cos_t 的连续偏置：静止时后方图标自然在右侧露角，跨 ±π 环绕零跳变
+    let (radius, peek_x, front_bias) = if total == 2 {
+        (11.2_f32, 8.8 * back * back * back, -2.0 * depth * depth)
+    } else {
+        (11.6_f32, 0.0, 0.0)
+    };
+    let dx = radius * sin_t + peek_x + front_bias;
+    let dy = -1.6 * back;
+
+    // 卡片始终正对用户（等比近大远小，不做 Y 轴压扁或斜切）
+    let scale = lerp(0.66, 1.0, depth);
+
+    let alpha = match total {
+        2 => lerp(0.82, 1.0, depth.powf(0.70)),
+        3 => lerp(0.62, 1.0, depth.powf(0.70)),
+        _ => lerp(0.28, 1.0, depth.powf(0.85)),
+    };
+    // 压暗低层级后方图标，强化前后景层次感
+    let shade = back.powf(0.85) * if total == 2 { 0.42 } else { 0.50 };
+    let rim_alpha = clamp01((depth - 0.72) / 0.28) * 0.32;
+
+    CarouselSlot3D {
+        dx,
+        dy,
+        scale,
+        depth,
+        alpha,
+        shade,
+        rim_alpha,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3151,5 +3261,46 @@ mod tests {
         assert_eq!(map.hit_test(215.0, 60.0), HitAction::PeriodSelect);
         assert_eq!(map.hit_test(280.0, 60.0), HitAction::CadenceSelect);
         assert_eq!(map.hit_test(50.0, 300.0), HitAction::DropdownDismiss);
+    }
+
+    #[test]
+    fn carousel_3d_slot_is_continuous_and_within_pill_bounds() {
+        // 单 Harness 居中且 1:1 原尺寸无压暗
+        let s1 = compute_carousel_3d_slot(0, 0.0, 1);
+        assert!(
+            s1.dx.abs() < 1e-4
+                && (s1.scale - 1.0).abs() < 1e-4
+                && (s1.depth - 1.0).abs() < 1e-4
+                && s1.shade < 1e-4
+        );
+
+        // N=2 跨 ±π 接缝完全连续无跳变，且静止时后方图标右侧清晰露角、缩小并压暗
+        let left_seam = compute_carousel_3d_slot(1, -0.0001, 2);
+        let right_seam = compute_carousel_3d_slot(1, 0.0001, 2);
+        assert!((left_seam.dx - right_seam.dx).abs() < 0.02);
+        assert!((left_seam.scale - right_seam.scale).abs() < 0.01);
+        assert!(left_seam.dx > 8.0 && left_seam.scale < 0.70 && left_seam.shade > 0.35);
+
+        // N=3 左右对称、低层级严格更小更暗，且所有相位均不越出 48 DIP 胶囊边界（半宽 24 DIP）
+        let front3 = compute_carousel_3d_slot(0, 0.0, 3);
+        let left3 = compute_carousel_3d_slot(2, 0.0, 3);
+        let right3 = compute_carousel_3d_slot(1, 0.0, 3);
+        assert!((left3.dx + right3.dx).abs() < 1e-3);
+        assert!((left3.scale - right3.scale).abs() < 1e-3);
+        assert!(left3.scale < front3.scale && left3.shade > front3.shade + 0.30);
+
+        for total in 2..=5 {
+            for step in 0..40 {
+                let pos = (step as f32) * 0.13;
+                for idx in 0..total {
+                    let s = compute_carousel_3d_slot(idx, pos, total);
+                    let edge = s.dx.abs() + 10.5 * s.scale;
+                    assert!(
+                        edge < 22.0,
+                        "total={total} pos={pos} idx={idx} edge={edge} exceeds pill half-width"
+                    );
+                }
+            }
+        }
     }
 }

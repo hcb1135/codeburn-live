@@ -234,8 +234,10 @@ export function WidgetApp() {
   const [anchor, setAnchor] = useState<{ left: number; top: number }>({ left: 0, top: 0 })
   const [appVersion, setAppVersion] = useState<string>(() => window.codeburn?.appVersion ?? '')
   const [featuredProvider, setFeaturedProvider] = useState<string | null>(null)
+  const providerOrderRef = useRef<string[]>([])
   const lastActivityByProviderRef = useRef<Map<string, number>>(new Map())
   const lastSwitchAtRef = useRef<number>(0)
+  const lastAutoRotateAtRef = useRef<number>(Date.now())
   const collapseEndTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const rafRef = useRef<number | null>(null)
 
@@ -618,20 +620,21 @@ export function WidgetApp() {
     } as React.CSSProperties
   }, [auraProfile])
 
+  // 保持 3D 圆柱物理槽位顺序稳定，避免新活动到达导致相邻图标互换座位
   const activeProviders = useMemo(() => {
-    const seen = new Set<string>()
-    const list: string[] = []
+    const present = new Set<string>()
+    for (const s of liveSessions) present.add(s.provider)
+    const list = providerOrderRef.current.filter(p => present.has(p))
     for (const s of liveSessions) {
-      if (!seen.has(s.provider)) {
-        seen.add(s.provider)
+      if (!list.includes(s.provider)) {
         list.push(s.provider)
       }
     }
+    providerOrderRef.current = list
     return list
   }, [liveSessions])
 
-  // Switch featured Harness ONLY when a Harness triggers a new request (newer lastActivityAt)
-  // or a new Harness starts, with a 2-second protection cooldown between switches.
+  // 活动优先切换：仅当某 Harness 触发新请求或新启动时立即切换（2 秒防抖冷却），并重置自动轮播倒计时
   useEffect(() => {
     if (activeProviders.length === 0) {
       lastActivityByProviderRef.current.clear()
@@ -662,19 +665,41 @@ export function WidgetApp() {
 
     setFeaturedProvider(current => {
       if (!current || !activeProviders.includes(current)) {
-        lastSwitchAtRef.current = Date.now()
+        const now = Date.now()
+        lastSwitchAtRef.current = now
+        lastAutoRotateAtRef.current = now
         return triggeredProvider ?? activeProviders[0]!
       }
-      if (triggeredProvider && triggeredProvider !== current) {
+      if (triggeredProvider) {
         const now = Date.now()
+        if (triggeredProvider === current) {
+          lastAutoRotateAtRef.current = now
+          return current
+        }
         if (now - lastSwitchAtRef.current >= 2000) {
           lastSwitchAtRef.current = now
+          lastAutoRotateAtRef.current = now
           return triggeredProvider
         }
       }
       return current
     })
   }, [activeProviders, liveSessions])
+
+  // 自动轮播：胶囊收起且存在多个活跃 Harness 时，空闲 4.2 秒平滑向前 3D 滚动展示
+  useEffect(() => {
+    if (activeProviders.length <= 1 || morphPhase !== 'collapsed') return
+    const timer = setInterval(() => {
+      const now = Date.now()
+      if (now - lastAutoRotateAtRef.current < 4200) return
+      lastAutoRotateAtRef.current = now
+      setFeaturedProvider(current => {
+        const curIdx = current ? Math.max(0, activeProviders.indexOf(current)) : 0
+        return activeProviders[(curIdx + 1) % activeProviders.length] ?? current
+      })
+    }, 400)
+    return () => clearInterval(timer)
+  }, [activeProviders, morphPhase])
 
   const carouselIdx = featuredProvider ? Math.max(0, activeProviders.indexOf(featuredProvider)) : 0
 
@@ -745,33 +770,43 @@ export function WidgetApp() {
                 ) : (
                   activeProviders.map((provider, idx) => {
                     const total = activeProviders.length
-                    // Horizontal iOS-style rolling stack:
-                    // 0 = front & center, 1+ = peeking to the right, total-1 = rolling out left
-                    const offset = (idx - carouselIdx + total) % total
-                    let transform = 'translateX(18px) scale(0.70)'
-                    let opacity = 0
-                    let zIndex = 0
-                    let filter = 'brightness(0.9)'
+                    // 3D 轨道环绕景深（卡片始终正对用户，不做 Y 轴旋转）：仅通过近大远小缩放与低层级压暗区分层次
+                    let transform = 'translate3d(0px, 0px, 0px) scale(1)'
+                    let opacity = 1
+                    let zIndex = 4
+                    let filter = 'brightness(1)'
 
-                    if (offset === 0) {
-                      transform = total === 1 ? 'translateX(0px) scale(1)' : 'translateX(-4px) scale(1)'
-                      opacity = 1
-                      zIndex = 3
-                      filter = 'brightness(1)'
-                    } else if (total > 1 && offset === 1) {
-                      transform = 'translateX(6px) scale(0.84)'
-                      opacity = 0.88
-                      zIndex = 2
-                      filter = 'brightness(0.96)'
-                    } else if (total > 2 && offset === 2) {
-                      transform = 'translateX(12px) scale(0.72)'
-                      opacity = 0.68
-                      zIndex = 1
-                      filter = 'brightness(0.92)'
-                    } else if (total > 1 && offset === total - 1) {
-                      transform = 'translateX(-14px) scale(0.78)'
-                      opacity = 0
-                      zIndex = 4
+                    if (total === 2) {
+                      const offset = (idx - carouselIdx + total) % total
+                      if (offset === 0) {
+                        transform = 'translate3d(-2px, 0px, 0px) scale(1)'
+                        opacity = 1
+                        zIndex = 4
+                        filter = 'brightness(1)'
+                      } else {
+                        transform = 'translate3d(8.8px, -1.6px, 0px) scale(0.66)'
+                        opacity = 0.82
+                        zIndex = 2
+                        filter = 'brightness(0.58)'
+                      }
+                    } else if (total >= 3) {
+                      let rel = ((idx - carouselIdx) % total + total) % total
+                      if (rel >= total / 2) rel -= total
+                      const theta = (rel / total) * Math.PI * 2
+                      const sinT = Math.sin(theta)
+                      const cosT = Math.cos(theta)
+                      const depth = (cosT + 1) * 0.5
+                      const back = 1 - depth
+                      const dx = sinT * 11.6
+                      const dy = -1.6 * back
+                      const scale = 0.66 + 0.34 * depth
+                      transform = `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0px) scale(${scale.toFixed(3)})`
+                      opacity = total === 3
+                        ? 0.62 + 0.38 * Math.pow(depth, 0.7)
+                        : 0.28 + 0.72 * Math.pow(depth, 0.85)
+                      zIndex = Math.round(depth * 10) + 1
+                      const brightness = 1 - Math.pow(back, 0.85) * 0.50
+                      filter = `brightness(${brightness.toFixed(2)})`
                     }
 
                     return (

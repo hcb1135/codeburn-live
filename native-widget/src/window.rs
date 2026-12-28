@@ -257,6 +257,11 @@ struct WidgetAppState {
     featured_provider: Option<String>,
     last_activity_by_provider: HashMap<String, i64>,
     last_switch_at: Instant,
+    // 胶囊体 Harness 3D 圆柱轮播弹簧状态
+    carousel_pos: f32,
+    carousel_target: f32,
+    carousel_vel: f32,
+    last_auto_rotate_at: Instant,
     prev_ranks: HashMap<String, usize>,
     prev_calls: HashMap<String, u64>,
     bumped_models: HashSet<String>,
@@ -702,23 +707,83 @@ impl WidgetAppState {
         }
     }
 
+    /// 将 3D 轮播平滑滚动至目标槽位索引；N=2 或自动轮播强制向前单向绕柱，N>=3 活动切入走最短弧
+    fn roll_carousel_to_index(&mut self, target_idx: usize, force_forward: bool) {
+        let n = self.active_providers.len();
+        if n <= 1 {
+            self.carousel_pos = 0.0;
+            self.carousel_target = 0.0;
+            self.carousel_vel = 0.0;
+            return;
+        }
+        let nf = n as f32;
+        let cur_mod = self.carousel_target.rem_euclid(nf);
+        let mut delta = (target_idx as f32 - cur_mod).rem_euclid(nf);
+        if delta < 1e-4 || (nf - delta).abs() < 1e-4 {
+            return;
+        }
+        if !force_forward && n >= 3 && delta > nf * 0.5 {
+            delta -= nf;
+        }
+        self.carousel_target += delta;
+        self.last_auto_rotate_at = Instant::now();
+        self.ensure_anim_timer();
+        self.needs_repaint = true;
+    }
+
+    /// 活动优先 + 自动轮播：多 Harness 且胶囊收起空闲满 4.2 秒后，自动向前 3D 滚转展示下一个 Harness
+    fn tick_auto_carousel(&mut self) {
+        const AUTO_CAROUSEL_INTERVAL: Duration = Duration::from_millis(4200);
+        let n = self.active_providers.len();
+        if n <= 1 || self.morph != MorphState::Collapsed || self.dragging {
+            return;
+        }
+        if (self.carousel_target - self.carousel_pos).abs() >= 0.01
+            || self.carousel_vel.abs() >= 0.02
+        {
+            return;
+        }
+        if self.last_auto_rotate_at.elapsed() < AUTO_CAROUSEL_INTERVAL {
+            return;
+        }
+        let cur_idx = self.carousel_target.rem_euclid(n as f32).round() as usize % n;
+        let next_idx = (cur_idx + 1) % n;
+        self.featured_provider = Some(self.active_providers[next_idx].clone());
+        // 注意：自动轮播不刷新 last_switch_at，确保新活动到达时可立即抢占（活动优先）
+        self.roll_carousel_to_index(next_idx, true);
+    }
+
     fn update_active_providers(&mut self) {
-        let mut list = Vec::new();
+        let mut present: HashSet<String> = HashSet::new();
         let mut latest_by_prov: HashMap<String, i64> = HashMap::new();
         for s in &self.live_sessions {
-            if !list.contains(&s.provider) {
-                list.push(s.provider.clone());
-            }
+            present.insert(s.provider.clone());
             let e = latest_by_prov.entry(s.provider.clone()).or_insert(0);
             if s.last_activity_ms > *e {
                 *e = s.last_activity_ms;
             }
         }
-        if list.is_empty() {
+        if present.is_empty() {
             self.active_providers.clear();
             self.last_activity_by_provider.clear();
             self.featured_provider = None;
+            self.carousel_pos = 0.0;
+            self.carousel_target = 0.0;
+            self.carousel_vel = 0.0;
             return;
+        }
+
+        // 保持 3D 圆柱上的物理槽位顺序稳定：已存在的 Harness 不因最新活动排序而互换座位，新加入的追加到末尾
+        let mut list: Vec<String> = self
+            .active_providers
+            .iter()
+            .filter(|p| present.contains(*p))
+            .cloned()
+            .collect();
+        for s in &self.live_sessions {
+            if !list.contains(&s.provider) {
+                list.push(s.provider.clone());
+            }
         }
 
         let mut triggered: Option<String> = None;
@@ -731,21 +796,58 @@ impl WidgetAppState {
             }
         }
         self.last_activity_by_provider = latest_by_prov;
+
+        let list_changed = list != self.active_providers;
+        let prev_featured = self.featured_provider.clone();
         self.active_providers = list;
+
+        // 当圆柱槽位数量或成员发生变化时，先将当前视觉正前方的 Harness 锚定到新列表索引，避免无故瞬移
+        if list_changed {
+            if self.active_providers.len() <= 1 {
+                self.carousel_pos = 0.0;
+                self.carousel_target = 0.0;
+                self.carousel_vel = 0.0;
+            } else if let Some(anchor_idx) = prev_featured
+                .as_deref()
+                .and_then(|p| self.active_providers.iter().position(|x| x == p))
+            {
+                let frac = (self.carousel_pos - self.carousel_target).clamp(-0.5, 0.5);
+                self.carousel_target = anchor_idx as f32;
+                self.carousel_pos = anchor_idx as f32 + frac;
+            } else {
+                self.carousel_pos = 0.0;
+                self.carousel_target = 0.0;
+                self.carousel_vel = 0.0;
+            }
+        }
 
         let keep = self
             .featured_provider
             .as_ref()
             .is_some_and(|p| self.active_providers.contains(p));
         if !keep {
-            self.featured_provider = triggered.or_else(|| self.active_providers.first().cloned());
+            let chosen = triggered.or_else(|| self.active_providers.first().cloned());
+            self.featured_provider = chosen.clone();
             self.last_switch_at = Instant::now();
-        } else if let Some(trig) = triggered {
-            if Some(&trig) != self.featured_provider.as_ref()
-                && self.last_switch_at.elapsed() >= Duration::from_secs(2)
+            self.last_auto_rotate_at = Instant::now();
+            if let Some(idx) = chosen
+                .as_deref()
+                .and_then(|p| self.active_providers.iter().position(|x| x == p))
             {
-                self.featured_provider = Some(trig);
+                if self.active_providers.len() > 1 {
+                    self.roll_carousel_to_index(idx, false);
+                }
+            }
+        } else if let Some(trig) = triggered {
+            if Some(&trig) == self.featured_provider.as_ref() {
+                // 当前正前方的 Harness 正在持续活跃：顺延自动轮播倒计时，保持焦点不乱切
+                self.last_auto_rotate_at = Instant::now();
+            } else if self.last_switch_at.elapsed() >= Duration::from_secs(2) {
+                self.featured_provider = Some(trig.clone());
                 self.last_switch_at = Instant::now();
+                if let Some(idx) = self.active_providers.iter().position(|x| x == &trig) {
+                    self.roll_carousel_to_index(idx, false);
+                }
             }
         }
     }
@@ -860,13 +962,40 @@ impl WidgetAppState {
         let (card_w, card_h, card_r) = self.current_card_dims();
         let aura_alive = self.aura.step(dt, aura_target_tps, card_w, card_h, card_r);
 
-        if morph_active || aura_alive || demo_tps.is_some() || self.needs_repaint {
+        // 推进胶囊体 Harness 3D 轮播弹簧（临界微弹性阻尼，起转利落、落位沉稳、静止零开销）
+        let mut carousel_active = false;
+        let diff = self.carousel_target - self.carousel_pos;
+        if diff.abs() > 0.0015 || self.carousel_vel.abs() > 0.008 {
+            let omega = 9.5_f32;
+            let zeta = 0.88_f32;
+            let accel = omega * omega * diff - 2.0 * zeta * omega * self.carousel_vel;
+            self.carousel_vel += accel * dt;
+            self.carousel_pos += self.carousel_vel * dt;
+            if (self.carousel_target - self.carousel_pos).abs() <= 0.0015
+                && self.carousel_vel.abs() <= 0.008
+            {
+                self.carousel_pos = self.carousel_target;
+                self.carousel_vel = 0.0;
+                let nf = self.active_providers.len().max(1) as f32;
+                if self.carousel_target.abs() > nf * 64.0 {
+                    let wrapped = self.carousel_target.rem_euclid(nf);
+                    self.carousel_target = wrapped;
+                    self.carousel_pos = wrapped;
+                }
+                self.needs_repaint = true;
+            } else {
+                carousel_active = true;
+            }
+        }
+
+        if morph_active || aura_alive || carousel_active || demo_tps.is_some() || self.needs_repaint
+        {
             self.paint_now();
             self.needs_repaint = false;
         }
 
-        // 无形变、无光效、无演示时自动停帧，实现待机 0.0% CPU 占用！
-        if !morph_active && !aura_alive && demo_tps.is_none() {
+        // 无形变、无光效、无 3D 轮播、无演示时自动停帧，实现待机 0.0% CPU 占用！
+        if !morph_active && !aura_alive && !carousel_active && demo_tps.is_none() {
             self.stop_anim_timer();
         }
     }
@@ -902,12 +1031,6 @@ impl WidgetAppState {
         let pill_opacity = clamp01(1.0 - self.morph_progress * 2.6);
         let panel_opacity = clamp01((self.morph_progress - 0.35) / 0.65);
 
-        let carousel_idx = self
-            .featured_provider
-            .as_ref()
-            .and_then(|p| self.active_providers.iter().position(|x| x == p))
-            .unwrap_or(0);
-
         let notice_ref = self.pricing_notice.as_ref().map(|(s, _)| s.as_str());
         let upd_notice_ref = self.update_notice.as_ref().map(|(s, _)| s.as_str());
         let input = RenderInput {
@@ -928,7 +1051,7 @@ impl WidgetAppState {
             overview: &self.overview,
             live_sessions: &self.live_sessions,
             active_providers: &self.active_providers,
-            carousel_idx,
+            carousel_pos: self.carousel_pos,
             effective_tps,
             is_demo_speed: is_demo,
             generating_count,
@@ -1397,6 +1520,10 @@ pub fn run_native_widget_loop(just_updated: bool) -> Result<(), String> {
             featured_provider: None,
             last_activity_by_provider: HashMap::new(),
             last_switch_at: Instant::now(),
+            carousel_pos: 0.0,
+            carousel_target: 0.0,
+            carousel_vel: 0.0,
+            last_auto_rotate_at: Instant::now(),
             prev_ranks: HashMap::new(),
             prev_calls: HashMap::new(),
             bumped_models: HashSet::new(),
@@ -1500,6 +1627,7 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_FRAME => st.step_frame_and_paint(),
                 TIMER_HOVER => {
                     st.tick_hover();
+                    st.tick_auto_carousel();
                     st.drain_bg_events();
                 }
                 _ => {}
