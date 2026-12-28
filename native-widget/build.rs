@@ -115,6 +115,7 @@ fn main() {
     let icon_path = manifest_dir.join("..").join("app").join("build").join("widget-icon.ico");
     println!("cargo:rerun-if-changed={}", icon_path.display());
     println!("cargo:rerun-if-changed=app.manifest");
+    println!("cargo:rerun-if-changed=Cargo.toml");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();

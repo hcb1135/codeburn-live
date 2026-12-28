@@ -36,6 +36,25 @@ function findMakensis() {
   throw new Error('makensis.exe not found')
 }
 
+function readExeProductVersion(exePath) {
+  if (process.platform !== 'win32') return ''
+  try {
+    const escaped = exePath.replace(/'/g, "''")
+    return execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `(Get-Item -LiteralPath '${escaped}').VersionInfo.ProductVersion`,
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    ).trim()
+  } catch {
+    return ''
+  }
+}
+
 const version = readCargoVersion()
 const exeSrc = join(nativeDir, 'target', 'release', 'CodeBurn.exe')
 const cliSrc = join(repoRoot, 'app', 'build', 'cli')
@@ -43,6 +62,19 @@ const iconSrc = join(repoRoot, 'app', 'build', 'widget-icon.ico')
 
 if (!existsSync(exeSrc)) {
   throw new Error(`Missing release binary: ${exeSrc} — run "cargo build --release" first`)
+}
+const cargoMtimeMs = statSync(join(nativeDir, 'Cargo.toml')).mtimeMs
+const exeMtimeMs = statSync(exeSrc).mtimeMs
+const exeVersion = readExeProductVersion(exeSrc)
+if (exeVersion && exeVersion !== version && exeVersion !== `${version}.0`) {
+  throw new Error(
+    `Stale release binary: ${exeSrc} reports ProductVersion "${exeVersion}", but native-widget/Cargo.toml is "${version}". Run "cargo build --release" after bumping Cargo.toml!`,
+  )
+}
+if (exeMtimeMs + 1000 < cargoMtimeMs) {
+  throw new Error(
+    `Stale release binary: ${exeSrc} is older than native-widget/Cargo.toml. Run "cargo build --release" first!`,
+  )
 }
 if (!existsSync(join(cliSrc, 'dist', 'cli.js'))) {
   throw new Error(`Missing staged CLI: ${cliSrc} — run "npm run build" in root and "npm run stage-cli" in app/ first`)

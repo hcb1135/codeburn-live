@@ -1793,7 +1793,9 @@ unsafe extern "system" fn wnd_proc(
                         } else {
                             snapped.x
                         };
-                        let py = snapped.y.clamp(wa.y + EDGE_SNAP_MARGIN, wa.y + wa.height - pill_ph - EDGE_SNAP_MARGIN);
+                        let min_py = wa.y + EDGE_SNAP_MARGIN;
+                        let max_py = (wa.y + wa.height - pill_ph - EDGE_SNAP_MARGIN).max(min_py);
+                        let py = snapped.y.clamp(min_py, max_py);
                         st.pill_pos = (px, py);
                         st.anchor_dip = (
                             (px - snapped.x) as f32 / st.dpi_scale,

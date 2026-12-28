@@ -1844,7 +1844,7 @@ impl NativeRenderer {
                 }
 
                 if self.hit_map.model_max_scroll > 0.5 {
-                    let thumb_h = (list_h * (list_h / total_h)).clamp(24.0, list_h);
+                    let thumb_h = (list_h * (list_h / total_h)).clamp(24.0_f32.min(list_h), list_h);
                     let thumb_y = list_area.y + (scroll / self.hit_map.model_max_scroll) * (list_h - thumb_h);
                     let sb_b = solid(rt, 148, 210, 255, 0.28 * op)?;
                     rt.FillRoundedRectangle(
@@ -1932,7 +1932,8 @@ impl NativeRenderer {
                 UpdateStatus::Available { version, .. } => {
                     let upd_txt = format!("↑ 更新至 v{version}");
                     let upd_tw = self.measure_text_width(&upd_txt, &self.formats.ui_semi_11);
-                    let upd_w = (upd_tw + 20.0).clamp(92.0, left_max_w);
+                    let upd_min_w = 92.0_f32.min(left_max_w);
+                    let upd_w = (upd_tw + 20.0).clamp(upd_min_w, left_max_w);
                     let upd_rect = RectF {
                         x: x0 + 12.0,
                         y: footer_y + 9.0,
@@ -2064,7 +2065,9 @@ impl NativeRenderer {
         let menu_h =
             pad_y * 2.0 + (items.len() as f32) * row_h + (items.len().saturating_sub(1) as f32) * gap;
         // 右侧与触发按钮对齐，并安全约束在面板左右留白之内
-        let menu_x = (anchor.x + anchor.w - menu_w).clamp(card.x + 10.0, card.x + card.w - menu_w - 10.0);
+        let menu_min_x = card.x + 10.0;
+        let menu_max_x = (card.x + card.w - menu_w - 10.0).max(menu_min_x);
+        let menu_x = (anchor.x + anchor.w - menu_w).clamp(menu_min_x, menu_max_x);
         let menu_y = anchor.y + anchor.h + 5.0;
         let menu_rect = RectF { x: menu_x, y: menu_y, w: menu_w, h: menu_h };
 
@@ -3301,6 +3304,87 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn morph_frames_with_update_available_never_panic() {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        let _com_guard = ComGuard(com_ok);
+
+        let mut renderer = NativeRenderer::new().expect("renderer");
+        let sim = AuraSimState::new(42);
+        let overview = OverviewSnapshot::default();
+        let sessions = Vec::new();
+        let providers = vec!["antigravity".to_string(), "dsh".to_string()];
+        let empty_set = HashSet::new();
+        let upd_state = UpdateStatus::Available {
+            version: "1.0.11".into(),
+            url: "https://github.com/hcb1135/codeburn-live/releases/download/v1.0.11/CodeBurn-Setup-1.0.11.exe".into(),
+            sha256: String::new(),
+            size: 5_700_000,
+            notes: "test".into(),
+        };
+        let mut buf = Vec::new();
+
+        // 覆盖整个胶囊 -> 面板展开过渡宽度（尤其是 220..236 DIP 窄过渡帧，防止 footer clamp min > max 闪退）
+        for step in 0..=40 {
+            let t = step as f32 / 40.0;
+            let card_w = lerp(PILL_W, PANEL_W, t);
+            let card_h = lerp(PILL_H, PANEL_H, t);
+            let card_r = lerp(PILL_RADIUS, PANEL_RADIUS, t);
+            let inp = RenderInput {
+                surface_w: PANEL_W,
+                surface_h: PANEL_H,
+                dpi_scale: 1.25,
+                card_x: PANEL_W - card_w,
+                card_y: 0.0,
+                card_w,
+                card_h,
+                card_r,
+                pill_opacity: clamp01(1.0 - t * 2.6),
+                panel_opacity: clamp01((t - 0.35) / 0.65),
+                now_ms: crate::types::now_epoch_ms(),
+                period: Period::Today,
+                cadence_ms: 500,
+                sort_by: SortMetric::Calls,
+                overview: &overview,
+                live_sessions: &sessions,
+                active_providers: &providers,
+                carousel_pos: 0.0,
+                effective_tps: 0.0,
+                is_demo_speed: false,
+                generating_count: 0,
+                syncing: false,
+                loading: false,
+                refreshing_pricing: false,
+                opening_web: false,
+                pricing_notice: None,
+                update_status: &upd_state,
+                update_notice: None,
+                error_msg: None,
+                bumped_models: &empty_set,
+                rank_ups: &empty_set,
+                harness_scroll: 0.0,
+                model_scroll: 0.0,
+                open_dropdown: OpenDropdown::None,
+                hovered_action: HitAction::None,
+                aura: &sim,
+            };
+            renderer
+                .render_into_bgra(&inp, &mut buf)
+                .unwrap_or_else(|e| panic!("morph step={step} card_w={card_w} failed: {e}"));
         }
     }
 }
