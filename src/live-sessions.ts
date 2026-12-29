@@ -47,7 +47,13 @@ export type AgyStreamSample = {
 }
 
 const antigravityStreamSamples = new Map<string, AgyStreamSample>()
-const antigravityCtxWindowCache = new Map<string, { mtimeMs: number; window: number }>()
+type AgyDbMeta = {
+  mtimeMs: number
+  contextWindow: number | null
+  project: string | null
+  branch: string | null
+}
+const antigravityDbMetaCache = new Map<string, AgyDbMeta>()
 
 /// 从 Antigravity SQLite `executor_metadata.data` protobuf 提取权威上下文上限（路径 #10.#2.#5，实测为 256000 / 512000）
 export function parseAntigravityExecutorContextWindow(raw: Uint8Array | string | null | undefined): number | null {
@@ -124,23 +130,181 @@ export function parseAntigravityExecutorContextWindow(raw: Uint8Array | string |
   return limit !== null && limit >= 16_000 && limit <= 10_000_000 ? limit : null
 }
 
-function lookupAntigravityContextWindow(dbPath: string, key: string, mtimeMs: number): number | null {
-  const cached = antigravityCtxWindowCache.get(key)
-  if (cached && cached.mtimeMs === mtimeMs) return cached.window
-  if (!isSqliteAvailable()) return null
+function workspaceUriToProjectName(rawUri: string): string | null {
+  const trimmed = rawUri.trim()
+  if (!trimmed) return null
+  const noQf = trimmed.split(/[?#]/, 1)[0] ?? trimmed
+  const stripped = noQf.replace(/^file:\/\//i, '')
+  let decoded = stripped
+  try {
+    decoded = decodeURIComponent(stripped)
+  } catch {
+    decoded = stripped
+  }
+  const parts = decoded.replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean)
+  const last = parts[parts.length - 1]?.trim()
+  return last || null
+}
+
+/// 从 Antigravity SQLite `trajectory_metadata_blob.data` protobuf 提取工作区项目名与 Git 分支
+/// - 顶层 #1 (repeated): #1.#1 工作区 URI、#1.#2 git 根 URI、#1.#4 Git 分支
+/// - 顶层 #7: 兜底工作区 URI
+/// - 顶层 #18: 项目 ID，无工作区会话固定为 `"outside-of-project"`
+export function parseAntigravityTrajectoryWorkspace(
+  raw: Uint8Array | string | null | undefined,
+): { project: string | null; branch: string | null } {
+  if (!raw) return { project: null, branch: null }
+  const buf = typeof raw === 'string' ? new TextEncoder().encode(raw) : raw
+  const decoder = new TextDecoder('utf-8', { fatal: false })
+  const readVarint = (b: Uint8Array, pos: number): { val: bigint; next: number } | null => {
+    let val = 0n
+    let shift = 0n
+    let i = pos
+    while (i < b.length) {
+      const byte = b[i++]!
+      val |= BigInt(byte & 0x7f) << shift
+      if ((byte & 0x80) === 0) return { val, next: i }
+      shift += 7n
+      if (shift > 63n) return null
+    }
+    return null
+  }
+  const parseWorkspaceMsg = (b: Uint8Array): { project: string | null; branch: string | null } => {
+    let off = 0
+    let primaryUri: string | null = null
+    let gitRootUri: string | null = null
+    let branch: string | null = null
+    while (off < b.length) {
+      const tag = readVarint(b, off)
+      if (!tag) break
+      off = tag.next
+      const fn = Number(tag.val >> 3n)
+      const wt = Number(tag.val & 7n)
+      if (wt === 0) {
+        const v = readVarint(b, off)
+        if (!v) break
+        off = v.next
+      } else if (wt === 2) {
+        const l = readVarint(b, off)
+        if (!l) break
+        off = l.next
+        const len = Number(l.val)
+        if (off + len > b.length) break
+        const slice = b.subarray(off, off + len)
+        off += len
+        const text = decoder.decode(slice).trim()
+        if (text) {
+          if (fn === 1 && primaryUri === null) primaryUri = text
+          else if (fn === 2 && gitRootUri === null) gitRootUri = text
+          else if (fn === 4 && branch === null) branch = text
+        }
+      } else if (wt === 1) off += 8
+      else if (wt === 5) off += 4
+      else break
+    }
+    const project =
+      (primaryUri ? workspaceUriToProjectName(primaryUri) : null) ??
+      (gitRootUri ? workspaceUriToProjectName(gitRootUri) : null)
+    return { project, branch }
+  }
+
+  let off = 0
+  const projects: string[] = []
+  let branch: string | null = null
+  let fallbackProject: string | null = null
+  let isOutsideOfProject = false
+
+  while (off < buf.length) {
+    const tag = readVarint(buf, off)
+    if (!tag) break
+    off = tag.next
+    const fn = Number(tag.val >> 3n)
+    const wt = Number(tag.val & 7n)
+    if (wt === 0) {
+      const v = readVarint(buf, off)
+      if (!v) break
+      off = v.next
+    } else if (wt === 2) {
+      const l = readVarint(buf, off)
+      if (!l) break
+      off = l.next
+      const len = Number(l.val)
+      if (off + len > buf.length) break
+      const slice = buf.subarray(off, off + len)
+      off += len
+      if (fn === 1) {
+        const parsed = parseWorkspaceMsg(slice)
+        if (parsed.project && !projects.some(x => x.toLowerCase() === parsed.project!.toLowerCase())) {
+          projects.push(parsed.project)
+        }
+        if (branch === null && parsed.branch) branch = parsed.branch
+      } else if (fn === 7 && fallbackProject === null) {
+        fallbackProject = workspaceUriToProjectName(decoder.decode(slice))
+      } else if (fn === 18) {
+        if (decoder.decode(slice).trim() === 'outside-of-project') {
+          isOutsideOfProject = true
+        }
+      }
+    } else if (wt === 1) off += 8
+    else if (wt === 5) off += 4
+    else break
+  }
+
+  const project =
+    projects.length === 1
+      ? projects[0]!
+      : projects.length > 1
+        ? `${projects[0]!} +${projects.length - 1}`
+        : fallbackProject ?? (isOutsideOfProject ? '无工作区' : null)
+
+  return { project, branch }
+}
+
+function lookupAntigravityDbMeta(
+  dbPath: string,
+  key: string,
+  mtimeMs: number,
+): { contextWindow: number | null; project: string | null; branch: string | null } {
+  const cached = antigravityDbMetaCache.get(key)
+  if (cached && cached.mtimeMs === mtimeMs) {
+    return { contextWindow: cached.contextWindow, project: cached.project, branch: cached.branch }
+  }
+  const prev = cached ?? { mtimeMs: 0, contextWindow: null, project: null, branch: null }
+  if (!isSqliteAvailable()) {
+    return { contextWindow: prev.contextWindow, project: prev.project, branch: prev.branch }
+  }
   let db: ReturnType<typeof openDatabase> | null = null
+  const result = {
+    contextWindow: prev.contextWindow,
+    project: prev.project,
+    branch: prev.branch,
+  }
   try {
     db = openDatabase(dbPath)
-    const rows = db.query<{ data: Uint8Array | string | null }>(
-      'SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1',
-    )
-    const win = parseAntigravityExecutorContextWindow(rows[0]?.data)
-    if (win !== null) {
-      antigravityCtxWindowCache.set(key, { mtimeMs, window: win })
+    try {
+      const rows = db.query<{ data: Uint8Array | string | null }>(
+        'SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1',
+      )
+      const win = parseAntigravityExecutorContextWindow(rows[0]?.data)
+      if (win !== null) result.contextWindow = win
+    } catch {
+      // executor_metadata 不存在或为空时不影响工作区读取
     }
-    return win
+    try {
+      const rows = db.query<{ data: Uint8Array | string | null }>(
+        "SELECT data FROM trajectory_metadata_blob ORDER BY (id = 'main') DESC LIMIT 1",
+      )
+      const ws = parseAntigravityTrajectoryWorkspace(rows[0]?.data)
+      if (ws.project !== null) result.project = ws.project
+      if (ws.branch !== null) result.branch = ws.branch
+    } catch {
+      // 旧库无 trajectory_metadata_blob 表时安全回退
+    }
+    if (antigravityDbMetaCache.size > 256) antigravityDbMetaCache.clear()
+    antigravityDbMetaCache.set(key, { mtimeMs, ...result })
+    return result
   } catch {
-    return null
+    return result
   } finally {
     db?.close()
   }
@@ -1067,16 +1231,16 @@ async function collectLiveAntigravityInputs(
       model = await getCachedAntigravityModel(s.id)
     }
 
-    const explicitCtxWindow = lookupAntigravityContextWindow(dbPath, `${s.dirName}:${s.id}`, s.mtimeMs)
+    const dbMeta = lookupAntigravityDbMeta(dbPath, `${s.dirName}:${s.id}`, s.mtimeMs)
 
     inputs.push({
       id: s.id,
       provider: 'antigravity',
-      project: s.projectLabel,
-      branch: null,
+      project: dbMeta.project ?? s.projectLabel,
+      branch: dbMeta.branch,
       model,
       contextTokens,
-      contextWindow: resolveLiveContextWindow(model, contextTokens, explicitCtxWindow),
+      contextWindow: resolveLiveContextWindow(model, contextTokens, dbMeta.contextWindow),
       startedMs: s.birthtimeMs,
       lastActivityMs,
       subagentActivityMs: [],

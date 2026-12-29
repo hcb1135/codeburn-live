@@ -11,6 +11,7 @@ import {
   collectLiveSessionInputs,
   filterExitedProviderSessions,
   parseAntigravityExecutorContextWindow,
+  parseAntigravityTrajectoryWorkspace,
   parseCodexTail,
   resolveLiveContextWindow,
   scanTranscript,
@@ -409,6 +410,62 @@ describe('buildLiveSessions real-time token speed rollup', () => {
     const agyWin = parseAntigravityExecutorContextWindow(execPb)
     expect(agyWin).toBe(512_000)
     expect(resolveLiveContextWindow('gemini-4-neon-xhigh', 476_934, agyWin)).toBe(512_000)
+  })
+
+  it('parses Antigravity trajectory_metadata_blob workspace and git branch', () => {
+    const enc = new TextEncoder()
+    const pbBytes = (field: number, data: Uint8Array): Uint8Array => {
+      const out: number[] = []
+      let tag = (field << 3) | 2
+      while (tag >= 0x80) {
+        out.push((tag & 0x7f) | 0x80)
+        tag >>>= 7
+      }
+      out.push(tag)
+      let len = data.length
+      while (len >= 0x80) {
+        out.push((len & 0x7f) | 0x80)
+        len >>>= 7
+      }
+      out.push(len)
+      return new Uint8Array([...out, ...data])
+    }
+    const concat = (...arrs: Uint8Array[]): Uint8Array => {
+      const total = arrs.reduce((s, a) => s + a.length, 0)
+      const res = new Uint8Array(total)
+      let off = 0
+      for (const a of arrs) {
+        res.set(a, off)
+        off += a.length
+      }
+      return res
+    }
+
+    const ws1 = concat(
+      pbBytes(1, enc.encode('file:///d:/program%20files/CodeBurn')),
+      pbBytes(4, enc.encode('main')),
+    )
+    expect(parseAntigravityTrajectoryWorkspace(pbBytes(1, ws1))).toEqual({
+      project: 'CodeBurn',
+      branch: 'main',
+    })
+
+    const wsCn = pbBytes(1, enc.encode('file:///f:/WorkSpace/%E6%B5%8B%E8%AF%95%E9%A1%B9%E7%9B%AE'))
+    const ws2 = pbBytes(1, enc.encode('file:///f:/WorkSpace/SocialProject'))
+    expect(parseAntigravityTrajectoryWorkspace(concat(pbBytes(1, wsCn), pbBytes(1, ws2)))).toEqual({
+      project: '测试项目 +1',
+      branch: null,
+    })
+
+    expect(parseAntigravityTrajectoryWorkspace(pbBytes(7, enc.encode('file:///f%3A/WorkSpace/FitX_Games')))).toEqual({
+      project: 'FitX_Games',
+      branch: null,
+    })
+
+    expect(parseAntigravityTrajectoryWorkspace(pbBytes(18, enc.encode('outside-of-project')))).toEqual({
+      project: '无工作区',
+      branch: null,
+    })
   })
 
   it('uses full turn duration for multi-chunk Claude assistant messages with same id', async () => {

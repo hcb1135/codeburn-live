@@ -99,6 +99,49 @@ fn path_basename(p: &str) -> String {
         .to_string()
 }
 
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn workspace_uri_to_project_name(raw_uri: &str) -> Option<String> {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_qf = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let stripped = if no_qf.len() >= 7 && no_qf[..7].eq_ignore_ascii_case("file://") {
+        &no_qf[7..]
+    } else {
+        no_qf
+    };
+    let decoded = percent_decode_utf8(stripped);
+    let norm = decoded.replace('\\', "/");
+    let seg = norm
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(seg.to_string())
+}
+
 fn reported_context_window(model: &str, context_tokens: u64) -> Option<u64> {
     if context_tokens == 0 {
         return None;
@@ -258,6 +301,163 @@ fn parse_agy_executor_context_window(buf: &[u8]) -> Option<u64> {
     } else {
         None
     }
+}
+
+/// 从 Antigravity SQLite `trajectory_metadata_blob.data` protobuf 提取当前工作区项目名与 Git 分支
+/// - 顶层 #1 (repeated): 工作区元数据（#1.#1 工作区 URI、#1.#2 git 根目录 URI、#1.#4 Git 分支名）
+/// - 顶层 #7: 兜底工作区 URI
+/// - 顶层 #18: 项目 ID，无工作区会话固定为 `"outside-of-project"`
+fn parse_agy_trajectory_workspace(buf: &[u8]) -> (Option<String>, Option<String>) {
+    fn read_varint(b: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+        let mut val: u64 = 0;
+        let mut shift: u32 = 0;
+        while pos < b.len() {
+            let byte = b[pos];
+            pos += 1;
+            val |= ((byte & 0x7f) as u64) << shift;
+            if (byte & 0x80) == 0 {
+                return Some((val, pos));
+            }
+            shift += 7;
+            if shift > 63 {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn parse_workspace_msg(b: &[u8]) -> (Option<String>, Option<String>) {
+        let mut off = 0usize;
+        let mut primary_uri: Option<&str> = None;
+        let mut git_root_uri: Option<&str> = None;
+        let mut branch: Option<String> = None;
+        while off < b.len() {
+            let Some((tag, next)) = read_varint(b, off) else { break };
+            off = next;
+            let fn_num = tag >> 3;
+            let wt = tag & 7;
+            match wt {
+                0 => {
+                    let Some((_, next)) = read_varint(b, off) else { break };
+                    off = next;
+                }
+                2 => {
+                    let Some((len, next)) = read_varint(b, off) else { break };
+                    off = next;
+                    let len = len as usize;
+                    if off + len > b.len() {
+                        break;
+                    }
+                    let slice = &b[off..off + len];
+                    off += len;
+                    if let Ok(text) = std::str::from_utf8(slice) {
+                        let t = text.trim();
+                        if !t.is_empty() {
+                            match fn_num {
+                                1 if primary_uri.is_none() => primary_uri = Some(t),
+                                2 if git_root_uri.is_none() => git_root_uri = Some(t),
+                                4 if branch.is_none() => branch = Some(t.to_string()),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                1 => {
+                    let Some(next) = off.checked_add(8) else { break };
+                    off = next;
+                }
+                5 => {
+                    let Some(next) = off.checked_add(4) else { break };
+                    off = next;
+                }
+                _ => break,
+            }
+        }
+        let proj = primary_uri
+            .and_then(workspace_uri_to_project_name)
+            .or_else(|| git_root_uri.and_then(workspace_uri_to_project_name));
+        (proj, branch)
+    }
+
+    let mut off = 0usize;
+    let mut projects: Vec<String> = Vec::new();
+    let mut branch: Option<String> = None;
+    let mut fallback_uri: Option<String> = None;
+    let mut is_outside_of_project = false;
+
+    while off < buf.len() {
+        let Some((tag, next)) = read_varint(buf, off) else { break };
+        off = next;
+        let fn_num = tag >> 3;
+        let wt = tag & 7;
+        match wt {
+            0 => {
+                let Some((_, next)) = read_varint(buf, off) else { break };
+                off = next;
+            }
+            2 => {
+                let Some((len, next)) = read_varint(buf, off) else { break };
+                off = next;
+                let len = len as usize;
+                if off + len > buf.len() {
+                    break;
+                }
+                let slice = &buf[off..off + len];
+                off += len;
+                match fn_num {
+                    1 => {
+                        let (proj, br) = parse_workspace_msg(slice);
+                        if let Some(p) = proj {
+                            if !projects.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                                projects.push(p);
+                            }
+                        }
+                        if branch.is_none() && br.is_some() {
+                            branch = br;
+                        }
+                    }
+                    7 if fallback_uri.is_none() => {
+                        if let Ok(text) = std::str::from_utf8(slice) {
+                            if let Some(p) = workspace_uri_to_project_name(text) {
+                                fallback_uri = Some(p);
+                            }
+                        }
+                    }
+                    18 => {
+                        if let Ok(text) = std::str::from_utf8(slice) {
+                            if text.trim() == "outside-of-project" {
+                                is_outside_of_project = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            1 => {
+                let Some(next) = off.checked_add(8) else { break };
+                off = next;
+            }
+            5 => {
+                let Some(next) = off.checked_add(4) else { break };
+                off = next;
+            }
+            _ => break,
+        }
+    }
+
+    let project = if projects.len() == 1 {
+        Some(projects.remove(0))
+    } else if projects.len() > 1 {
+        Some(format!("{} +{}", projects[0], projects.len() - 1))
+    } else if fallback_uri.is_some() {
+        fallback_uri
+    } else if is_outside_of_project {
+        Some("无工作区".to_string())
+    } else {
+        None
+    };
+
+    (project, branch)
 }
 
 /// 从 Antigravity SQLite steps.metadata protobuf 提取字段时间戳与已提交输出 token（#1 开始时间，#7/#8 结束时间，#9.#3 输出总 token）
@@ -524,13 +724,21 @@ struct LiveInput {
     turn_ended: bool,
 }
 
+/// Antigravity 单会话 SQLite 元数据缓存（一次只读打开同时提取上下文上限与工作区/分支）
+#[derive(Debug, Default, Clone)]
+struct AgyDbMeta {
+    context_window: Option<u64>,
+    project: Option<String>,
+    branch: Option<String>,
+}
+
 /// 高性能纯原生实时会话与速度采集器（全进程内运行，无 Node 子进程，单次采集 ~2–15ms）
 pub struct NativeLiveEngine {
     home: PathBuf,
     agy_samples: HashMap<String, AgyStreamSample>,
     agy_model_cache: HashMap<String, String>,
     agy_model_cache_stamp: Option<(i64, u64)>,
-    agy_ctx_window_cache: HashMap<String, (i64, u64)>,
+    agy_meta_cache: HashMap<String, (i64, AgyDbMeta)>,
     proc_cache: Option<(i64, HashSet<String>)>,
 }
 
@@ -541,7 +749,7 @@ impl NativeLiveEngine {
             agy_samples: HashMap::new(),
             agy_model_cache: HashMap::new(),
             agy_model_cache_stamp: None,
-            agy_ctx_window_cache: HashMap::new(),
+            agy_meta_cache: HashMap::new(),
             proc_cache: None,
         }
     }
@@ -615,29 +823,68 @@ impl NativeLiveEngine {
         None
     }
 
-    fn lookup_agy_context_window(&mut self, db_path: &Path, key: &str, mtime_ms: i64) -> Option<u64> {
-        if let Some(&(cached_mtime, cached_win)) = self.agy_ctx_window_cache.get(key) {
-            if cached_mtime == mtime_ms {
-                return Some(cached_win);
+    fn lookup_agy_db_meta(&mut self, db_path: &Path, key: &str, mtime_ms: i64) -> AgyDbMeta {
+        if let Some((cached_mtime, cached_meta)) = self.agy_meta_cache.get(key) {
+            if *cached_mtime == mtime_ms {
+                return cached_meta.clone();
             }
         }
+        let prev = self.agy_meta_cache.get(key).map(|(_, m)| m.clone()).unwrap_or_default();
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(db_path, flags).ok()?;
+        let Ok(conn) = Connection::open_with_flags(db_path, flags) else {
+            return prev;
+        };
         let _ = conn.busy_timeout(std::time::Duration::from_millis(35));
-        let mut stmt = conn
-            .prepare_cached("SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1")
-            .ok()?;
-        let blob: Option<Vec<u8>> = stmt
-            .query_row([], |r| match r.get_ref(0) {
-                Ok(rusqlite::types::ValueRef::Blob(b)) => Ok(Some(b.to_vec())),
-                Ok(rusqlite::types::ValueRef::Text(t)) => Ok(Some(t.to_vec())),
-                _ => Ok(None),
-            })
-            .ok()
-            .flatten();
-        let win = blob.as_deref().and_then(parse_agy_executor_context_window)?;
-        self.agy_ctx_window_cache.insert(key.to_string(), (mtime_ms, win));
-        Some(win)
+
+        let mut meta = AgyDbMeta {
+            context_window: prev.context_window,
+            project: prev.project,
+            branch: prev.branch,
+        };
+
+        // 1. 权威上下文上限（独立查询，空表不影响工作区读取）
+        if let Ok(mut stmt) = conn.prepare_cached("SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1") {
+            let blob: Option<Vec<u8>> = stmt
+                .query_row([], |r| match r.get_ref(0) {
+                    Ok(rusqlite::types::ValueRef::Blob(b)) => Ok(Some(b.to_vec())),
+                    Ok(rusqlite::types::ValueRef::Text(t)) => Ok(Some(t.to_vec())),
+                    _ => Ok(None),
+                })
+                .ok()
+                .flatten();
+            if let Some(win) = blob.as_deref().and_then(parse_agy_executor_context_window) {
+                meta.context_window = Some(win);
+            }
+        }
+
+        // 2. 工作区项目名与 Git 分支（约 700–900B 轻量静态元数据）
+        if let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT data FROM trajectory_metadata_blob ORDER BY (id = 'main') DESC LIMIT 1",
+        ) {
+            let blob: Option<Vec<u8>> = stmt
+                .query_row([], |r| match r.get_ref(0) {
+                    Ok(rusqlite::types::ValueRef::Blob(b)) => Ok(Some(b.to_vec())),
+                    Ok(rusqlite::types::ValueRef::Text(t)) => Ok(Some(t.to_vec())),
+                    _ => Ok(None),
+                })
+                .ok()
+                .flatten();
+            if let Some(raw) = blob.as_deref() {
+                let (proj, br) = parse_agy_trajectory_workspace(raw);
+                if proj.is_some() {
+                    meta.project = proj;
+                }
+                if br.is_some() {
+                    meta.branch = br;
+                }
+            }
+        }
+
+        if self.agy_meta_cache.len() > 256 {
+            self.agy_meta_cache.clear();
+        }
+        self.agy_meta_cache.insert(key.to_string(), (mtime_ms, meta.clone()));
+        meta
     }
 
     fn inspect_agy_sqlite_step(&mut self, db_path: &Path, key: &str, now_ms: i64) -> Option<AgySqliteProbe> {
@@ -873,22 +1120,25 @@ impl NativeLiveEngine {
                 model = self.lookup_cached_agy_model(&cand.id);
             }
 
-            // 优先从 Antigravity SQLite executor_metadata 读取真实每会话上下文上限（如 512K / 256K），再回退模型推测
-            let explicit_ctx_window = if db_path.is_file() {
-                self.lookup_agy_context_window(&db_path, &key, cand.mtime_ms)
+            // 一次只读查询同步提取 Antigravity 权威上下文上限与工作区/Git 分支，并按 mtime 缓存
+            let db_meta = if db_path.is_file() {
+                self.lookup_agy_db_meta(&db_path, &key, cand.mtime_ms)
             } else {
-                None
+                AgyDbMeta::default()
             };
-            let context_window = explicit_ctx_window.or_else(|| match (&model, context_tokens) {
+            let context_window = db_meta.context_window.or_else(|| match (&model, context_tokens) {
                 (Some(m), Some(ctx)) => reported_context_window(m, ctx),
                 _ => None,
             });
+            let project = db_meta
+                .project
+                .unwrap_or_else(|| cand.project_label.to_string());
 
             out.push(LiveInput {
                 id: cand.id,
                 provider: "antigravity".to_string(),
-                project: cand.project_label.to_string(),
-                branch: None,
+                project,
+                branch: db_meta.branch,
                 model,
                 context_tokens,
                 context_window,
@@ -2457,5 +2707,88 @@ mod tests {
         // f10: tag 0x52, len 6 -> 8 bytes
         let exec_pb = [0x52u8, 6, 0x12, 4, 0x28, 0x80, 0xa0, 0x1f];
         assert_eq!(parse_agy_executor_context_window(&exec_pb), Some(512_000));
+    }
+
+    #[test]
+    fn parses_agy_trajectory_workspace_and_branch_variants() {
+        fn pb_bytes(field: u64, data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut tag = (field << 3) | 2;
+            while tag >= 0x80 {
+                out.push(((tag & 0x7f) as u8) | 0x80);
+                tag >>= 7;
+            }
+            out.push(tag as u8);
+            let mut len = data.len() as u64;
+            while len >= 0x80 {
+                out.push(((len & 0x7f) as u8) | 0x80);
+                len >>= 7;
+            }
+            out.push(len as u8);
+            out.extend_from_slice(data);
+            out
+        }
+
+        // 1. 含空格编码 URI + Git 分支
+        let mut ws1 = Vec::new();
+        ws1.extend(pb_bytes(1, b"file:///d:/program%20files/CodeBurn"));
+        ws1.extend(pb_bytes(4, b"main"));
+        let blob1 = pb_bytes(1, &ws1);
+        assert_eq!(
+            parse_agy_trajectory_workspace(&blob1),
+            (Some("CodeBurn".into()), Some("main".into()))
+        );
+
+        // 2. 中文 UTF-8 URL 编码 + 无分支 + 多工作区
+        let mut ws_cn = Vec::new();
+        ws_cn.extend(pb_bytes(1, b"file:///f:/WorkSpace/%E6%B5%8B%E8%AF%95%E9%A1%B9%E7%9B%AE"));
+        let mut ws_second = Vec::new();
+        ws_second.extend(pb_bytes(1, b"file:///f:/WorkSpace/SocialProject"));
+        let mut blob_multi = pb_bytes(1, &ws_cn);
+        blob_multi.extend(pb_bytes(1, &ws_second));
+        assert_eq!(
+            parse_agy_trajectory_workspace(&blob_multi),
+            (Some("测试项目 +1".into()), None)
+        );
+
+        // 3. 仅顶层 #7 兜底 URI
+        let blob_f7 = pb_bytes(7, b"file:///f%3A/WorkSpace/FitX_Games");
+        assert_eq!(
+            parse_agy_trajectory_workspace(&blob_f7),
+            (Some("FitX_Games".into()), None)
+        );
+
+        // 4. 项目外会话（#18 = outside-of-project）
+        let blob_outside = pb_bytes(18, b"outside-of-project");
+        assert_eq!(
+            parse_agy_trajectory_workspace(&blob_outside),
+            (Some("无工作区".into()), None)
+        );
+
+        // 5. 端到端 SQLite：executor_metadata 为空时仍可独立提取 trajectory_metadata_blob
+        let tmp_db = std::env::temp_dir().join(format!(
+            "codeburn-agy-ws-test-{}.db",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_db);
+        {
+            let conn = Connection::open(&tmp_db).expect("create test sqlite");
+            conn.execute_batch(
+                "CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);",
+            )
+            .expect("create schema");
+            conn.execute(
+                "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+                [&blob1],
+            )
+            .expect("insert metadata");
+        }
+        let mut eng = NativeLiveEngine::new();
+        let meta = eng.lookup_agy_db_meta(&tmp_db, "antigravity:test", 12345);
+        assert_eq!(meta.context_window, None);
+        assert_eq!(meta.project.as_deref(), Some("CodeBurn"));
+        assert_eq!(meta.branch.as_deref(), Some("main"));
+        let _ = fs::remove_file(&tmp_db);
     }
 }
