@@ -1297,7 +1297,8 @@ impl NativeLiveEngine {
             return;
         }
         let today = Local::now();
-        for offset in [0i64, 1i64] {
+        // 扫描近 7 天目录（仅读取未压缩 .jsonl），兼容跨多天持续使用的 Codex 长会话
+        for offset in 0i64..=6i64 {
             let d = today - Duration::days(offset);
             let dir = sessions_root
                 .join(d.format("%Y").to_string())
@@ -2477,39 +2478,70 @@ fn build_live_sessions(inputs: Vec<LiveInput>, now_ms: i64, window_seconds: u64)
     }
 }
 
+/// 过滤目录监听事件路径：
+/// - 常规会话目录下忽略 SQLite 读锁 `-shm`；
+/// - `~/.codex` 顶层目录仅放行随轮次实时推进的 SQLite 状态/历史库（防 Windows NTFS 持句柄写 rollout 冻结 mtime 漏唤醒），
+///   严格过滤 `logs_*`、`.codex-global-state.*`、`models_cache.json` 等空闲噪音，保证空闲零唤醒。
+fn is_relevant_watcher_path(path: &Path, codex_homes: &[PathBuf]) -> bool {
+    let s = path.to_string_lossy();
+    if s.ends_with("-shm") {
+        return false;
+    }
+    if let Some(parent) = path.parent() {
+        if codex_homes.iter().any(|home| home.as_path() == parent) {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_turn_db = name.starts_with("state_")
+                || name.starts_with("thread_history_")
+                || name.starts_with("turn_metadata_");
+            return is_turn_db && (name.ends_with(".sqlite") || name.ends_with(".sqlite-wal"));
+        }
+    }
+    true
+}
+
 /// 启动 Windows ReadDirectoryChangesW 文件监听：检测到活跃会话写入立即置脏标志，实现 < 250ms 实时唤醒
 pub fn start_session_watchers(
     live_dirty: Arc<AtomicBool>,
     overview_dirty: Arc<AtomicBool>,
 ) -> Option<notify::RecommendedWatcher> {
     let home = home_dir();
+    let mut codex_homes = vec![home.join(".codex")];
+    if let Some(codex_home) = std::env::var_os("CODEX_HOME") {
+        let p = PathBuf::from(codex_home);
+        if !codex_homes.contains(&p) {
+            codex_homes.push(p);
+        }
+    }
+
     let mut roots = vec![
         home.join(".gemini").join("antigravity").join("conversations"),
         home.join(".gemini").join("antigravity").join("brain"),
         home.join(".gemini").join("antigravity-cli").join("conversations"),
         home.join(".gemini").join("antigravity-ide").join("conversations"),
         home.join(".claude").join("projects"),
-        home.join(".codex").join("sessions"),
         home.join(".dsh").join("sessions"),
         home.join(".kimi").join("sessions"),
         home.join(".zcode").join("cli").join("db"),
     ];
-    if let Some(codex_home) = std::env::var_os("CODEX_HOME") {
-        roots.push(PathBuf::from(codex_home).join("sessions"));
+    for ch in &codex_homes {
+        roots.push(ch.join("sessions"));
     }
 
     let ld = live_dirty.clone();
     let od = overview_dirty.clone();
+    let watch_codex_homes = codex_homes.clone();
     let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
         let Ok(ev) = res else { return };
         if matches!(ev.kind, EventKind::Access(_)) {
             return;
         }
-        // 过滤 SQLite 读取触发的 -shm 文件噪音
-        let relevant = ev.paths.iter().any(|p| {
-            let s = p.to_string_lossy();
-            !s.ends_with("-shm")
-        });
+        let relevant = ev
+            .paths
+            .iter()
+            .any(|p| is_relevant_watcher_path(p, &watch_codex_homes));
         if relevant {
             ld.store(true, Ordering::Release);
             od.store(true, Ordering::Release);
@@ -2520,6 +2552,12 @@ pub fn start_session_watchers(
     let mut armed = 0usize;
     for root in roots {
         if root.is_dir() && watcher.watch(&root, RecursiveMode::Recursive).is_ok() {
+            armed += 1;
+        }
+    }
+    // 非递归监听 .codex 顶层状态/历史库，兜底 Windows NTFS 持句柄写 rollout 不触发目录 mtime 变更的情况
+    for ch in codex_homes {
+        if ch.is_dir() && watcher.watch(&ch, RecursiveMode::NonRecursive).is_ok() {
             armed += 1;
         }
     }
@@ -2790,5 +2828,27 @@ mod tests {
         assert_eq!(meta.project.as_deref(), Some("CodeBurn"));
         assert_eq!(meta.branch.as_deref(), Some("main"));
         let _ = fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn codex_watcher_filter_accepts_turn_dbs_and_rejects_idle_noise() {
+        let codex_home = PathBuf::from(r"C:\Users\Test\.codex");
+        let homes = vec![codex_home.clone()];
+
+        // 放行会随 Codex 轮次推进的 SQLite/WAL 文件与 sessions 下的 rollout
+        assert!(is_relevant_watcher_path(&codex_home.join("state_5.sqlite"), &homes));
+        assert!(is_relevant_watcher_path(&codex_home.join("state_5.sqlite-wal"), &homes));
+        assert!(is_relevant_watcher_path(&codex_home.join("thread_history_1.sqlite"), &homes));
+        assert!(is_relevant_watcher_path(&codex_home.join("turn_metadata_1.sqlite-wal"), &homes));
+        assert!(is_relevant_watcher_path(
+            &codex_home.join("sessions").join("2026").join("12").join("29").join("rollout-test.jsonl"),
+            &homes
+        ));
+
+        // 过滤高频噪音与只读锁文件，防止空闲时误唤醒
+        assert!(!is_relevant_watcher_path(&codex_home.join("state_5.sqlite-shm"), &homes));
+        assert!(!is_relevant_watcher_path(&codex_home.join("logs_2.sqlite-wal"), &homes));
+        assert!(!is_relevant_watcher_path(&codex_home.join(".codex-global-state.sqlite"), &homes));
+        assert!(!is_relevant_watcher_path(&codex_home.join("models_cache.json"), &homes));
     }
 }

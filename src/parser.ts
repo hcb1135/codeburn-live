@@ -1,6 +1,6 @@
 import { homedir } from 'node:os'
 import { existsSync } from 'fs'
-import { lstat, readFile, readdir, stat } from 'fs/promises'
+import { lstat, open, readFile, readdir, stat } from 'fs/promises'
 import { createHash } from 'crypto'
 import { performance } from 'node:perf_hooks'
 import { basename, dirname, join, resolve, sep } from 'path'
@@ -3790,6 +3790,56 @@ function classifiedTurnSlicedToDays(turn: ClassifiedTurn, days: Set<string>): Cl
 // A failed source is re-read at most this often while its fingerprint holds.
 const FAILED_SOURCE_RETRY_MS = 24 * 60 * 60 * 1000
 
+const JSONL_TAIL_PEEK_BYTES = 64 * 1024
+const JSONL_TAIL_PEEK_FALLBACK_BYTES = 512 * 1024
+const JSONL_LEADING_TIMESTAMP_RE = /^\s*\{\s*"timestamp"\s*:\s*"([^"]+)"/
+
+// Windows NTFS 下长期持句柄追加写入的 JSONL（如 Codex Desktop 跨天会话）
+// 的 LastWriteTime 常冻结在文件创建时间。跳过 mtime 早于 dateRange.start 的
+// 文件前，抽查尾部记录时间戳以确认是否存在落入查询区间的新事件。
+async function readJsonlTailTimestampMs(filePath: string, sizeBytes: number): Promise<number | null> {
+  if (sizeBytes <= 0) return null
+  let handle: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    handle = await open(filePath, 'r')
+    for (const windowBytes of [JSONL_TAIL_PEEK_BYTES, JSONL_TAIL_PEEK_FALLBACK_BYTES]) {
+      const readLen = Math.min(sizeBytes, windowBytes)
+      const offset = Math.max(0, sizeBytes - readLen)
+      const buf = Buffer.allocUnsafe(readLen)
+      const { bytesRead } = await handle.read(buf, 0, readLen, offset)
+      if (bytesRead <= 0) return null
+      const text = buf.subarray(0, bytesRead).toString('utf-8')
+      const lines = text.split('\n')
+      // 从文件中间读取时，首段可能是半行残片
+      const startIdx = offset > 0 ? 1 : 0
+      for (let i = lines.length - 1; i >= startIdx; i--) {
+        const line = lines[i]?.trim()
+        if (!line) continue
+        let rawTs: string | undefined
+        const m = JSONL_LEADING_TIMESTAMP_RE.exec(line)
+        if (m) {
+          rawTs = m[1]
+        } else if (line.length <= 32 * 1024 && line.startsWith('{') && line.includes('"timestamp"')) {
+          try {
+            const parsed = JSON.parse(line) as { timestamp?: unknown }
+            if (typeof parsed.timestamp === 'string') rawTs = parsed.timestamp
+          } catch { /* 忽略尾部残缺行 */ }
+        }
+        if (rawTs) {
+          const ms = Date.parse(rawTs)
+          if (!Number.isNaN(ms)) return ms
+        }
+      }
+      if (offset === 0) return null
+    }
+    return null
+  } catch {
+    return null
+  } finally {
+    await handle?.close().catch(() => {})
+  }
+}
+
 export async function parseProviderSources(
   providerName: string,
   sources: SessionSource[],
@@ -3993,13 +4043,35 @@ export async function parseProviderSources(
   // The decision is per provider rather than pooled across Claude+Codex because
   // the two scans run one after the other — at most one pool is ever alive — and
   // a per-provider count is what the verbose line can honestly report.
+  // 在构造 workerJobs 之前统一按 dateRange 过滤 changedSources，确保 worker
+  // 队列与主解析循环位置严格一一对应；同时兜底 Windows NTFS mtime 冻结场景：
+  // 1. 已有缓存且文件大小发生变化（明确有新写入），绝不因旧 mtime 跳过；
+  // 2. 未缓存的纯文本 .jsonl 抽查尾部时间戳，若落入区间内则照常解析。
+  const eligibleChangedSources: SourceInfo[] = []
+  const rangeStartMs = dateRange?.start.getTime()
+  for (const item of changedSources) {
+    if (rangeStartMs !== undefined && item.fp.mtimeMs < rangeStartMs) {
+      const priorEntry = section.files[item.source.path]
+      const sizeChanged = priorEntry !== undefined && item.fp.sizeBytes !== priorEntry.fingerprint.sizeBytes
+      let hasInRangeTail = false
+      if (!sizeChanged && item.source.path.toLowerCase().endsWith('.jsonl')) {
+        const tailTsMs = await readJsonlTailTimestampMs(item.source.path, item.fp.sizeBytes)
+        hasInRangeTail = tailTsMs !== null && tailTsMs >= rangeStartMs
+      }
+      if (!sizeChanged && !hasInRangeTail) {
+        dateFloorSkippedProviders.add(providerName)
+        continue
+      }
+    }
+    eligibleChangedSources.push(item)
+  }
+
   const workerJobs: ParseJob[] = []
   const workerPaths = new Set<string>()
   let workerDiscards = 0
   let pendingBytes = 0
   if (providerName === 'codex' && !readOnly) {
-    for (const { source, fp } of changedSources) {
-      if (dateRange && fp.mtimeMs < dateRange.start.getTime()) continue
+    for (const { source, fp } of eligibleChangedSources) {
       if (await readCachedCodexResults(source.path)) continue
       workerJobs.push({ kind: 'codex', source })
       workerPaths.add(source.path)
@@ -4033,13 +4105,7 @@ export async function parseProviderSources(
   // being wiped on every iteration.
   const clearedPaths = new Set<string>()
   try {
-    for (const { source, fp } of changedSources) {
-      if (dateRange) {
-        if (fp.mtimeMs < dateRange.start.getTime()) {
-          dateFloorSkippedProviders.add(providerName)
-          continue
-        }
-      }
+    for (const { source, fp } of eligibleChangedSources) {
       filesParsedFromSource++
 
       // Clear stale entry before parse — but only once per path so that

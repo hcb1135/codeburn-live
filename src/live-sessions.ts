@@ -1374,7 +1374,7 @@ async function collectLiveCodexInputs(
 ): Promise<LiveSessionInput[]> {
   const sessionsRoot = join(codexHome, 'sessions')
   const dayDirs: string[] = []
-  for (const offsetDays of [0, 1]) {
+  for (const offsetDays of [0, 1, 2, 3, 4, 5, 6]) {
     const d = new Date(nowMs - offsetDays * 86_400_000)
     const yyyy = String(d.getFullYear())
     const mm = String(d.getMonth() + 1).padStart(2, '0')
