@@ -1,4 +1,26 @@
+<div align="center">
+
+<img src="assets/logo.png" alt="CodeBurn Live Logo" width="76" />
+
 # CodeBurn Live
+
+**看得见的 AI 算力流光 —— 面向 Windows 的纯原生 Rust + Direct2D AI Coding 实时监控悬浮窗与本地分析看板**
+
+[![Release](https://img.shields.io/github/v/release/hcb1135/codeburn-live?style=flat-square&color=38BDF8&label=Release)](https://github.com/hcb1135/codeburn-live/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0EA5E9?style=flat-square)](https://github.com/hcb1135/codeburn-live/releases/latest)
+[![Tech](https://img.shields.io/badge/Native-Rust%20%2B%20Win32%20%2B%20Direct2D-F59E0B?style=flat-square)](#极致性能基准与纯本地只读架构)
+[![Memory](https://img.shields.io/badge/Memory-16--35%20MB-10B981?style=flat-square)](#极致性能基准与纯本地只读架构)
+[![License](https://img.shields.io/badge/License-MIT-A855F7?style=flat-square)](LICENSE)
+
+[⬇️ 下载 Windows 安装包](https://github.com/hcb1135/codeburn-live/releases/latest) · [🎬 观看 1080p60 高清宣传片（含音效）](assets/promo/codeburn-live-promo.mp4) · [✨ 核心特性](#视觉特性全景) · [🛠 从源码构建](#从源码构建)
+
+<br />
+
+<img src="assets/promo/hero-banner.png" alt="CodeBurn Live 旗舰主视觉" width="100%" />
+
+</div>
+
+---
 
 > **开源致谢与非官方声明 / Upstream Attribution & Disclaimer**
 >
@@ -8,35 +30,96 @@
 
 ---
 
-**CodeBurn Live** 是一个面向 Windows 的超轻量化 AI Coding Token / 费用实时监控悬浮窗与本地分析看板，支持同时聚合 Claude Code、Codex、Cursor、Antigravity、DeepSeek Harness、Gemini CLI 等多种本地 AI 编程工具的会话日志，**全程纯本地只读解析，数据不离开本机**。
+## 🎬 实机效果演示
 
-## 相对上游 CodeBurn 的核心定制特性
+> 下方动图由原生 Direct2D 渲染管线与本地 Web 看板实机离屏采集；点击 **[这里观看 1080p 60fps 完整高清宣传片（MP4 · 含定制音效）](assets/promo/codeburn-live-promo.mp4)**。
 
-- **纯原生 Rust + Win32 + Direct2D 悬浮窗（`native-widget/`）**：
-  - 彻底移除 Electron / Chromium 运行时，单进程常驻内存仅约 **16–35 MB**，增量文件监控扫描延迟 **< 20 ms**，安装包体积约 **5.5 MB**。
-  - 支持迷你悬浮胶囊与展开实时面板双形态，内置自绘暗色毛玻璃自定义下拉菜单。
-- **实时 Token 速率轮廓流光与闪电特效**：
-  - 实时汇总所有活跃 Agent 的输出与思考速度（`tok/s`），绕胶囊/面板外轮廓平滑流动。
-  - 引入曲率视觉等速相位映射（消除圆角与半圆弯道加速感）与双对称轨道防首尾相连机制；速率超过 `500 tok/s` 时叠加瞬态超细裂纹闪电。
-- **多源免 Key 在线模型价格引擎**：
-  - 支持启动自动、每 24 小时及手动一键从 LiteLLM / `models.dev` / Pydantic `genai-prices` / OpenRouter 并发刷新最新模型单价，并支持热生效重算。
-- **内置 GitHub Releases 自动更新**：
-  - 原生 WinHTTP 检查更新、支持 `302` CDN 跳转与流式 `SHA-256` 校验，支持带进度条的 `/AUTOUPDATE` 静默覆盖升级与自动重启。
-- **合规与隐私强化**：
-  - Antigravity 数据采集改写为纯本地只读 SQLite 与磁盘缓存读取，移除进程列表探测与本地 RPC 探针。
-- **完整数据 Web 面板修复与增强（`codeburn web`）**：
-  - 修复多模块空白展示与聚合统计逻辑，支持从悬浮窗或托盘一键打开本地 Web 完整看板。
+<div align="center">
+  <a href="assets/promo/codeburn-live-promo.mp4" title="点击观看 1080p60 高清宣传片">
+    <img src="assets/promo/codeburn-live-demo.webp" alt="CodeBurn Live 实时演示：3D 胶囊轮播、流光闪电、展开面板与本地 Web 看板" width="100%" />
+  </a>
+</div>
 
-## 下载与安装（Windows）
+---
 
-前往本仓库 **[Releases 页面](https://github.com/hcb1135/codeburn-live/releases/latest)** 下载最新的 `CodeBurn-Setup-<version>.exe` 安装即可。安装后可通过系统托盘右键菜单「检查软件更新」自动获取后续版本。
+## ✨ 视觉特性全景
 
-## 从源码构建
+**CodeBurn Live** 实时聚合 **Antigravity、Claude Code、Codex、Cursor、DeepSeek Harness、Gemini CLI** 等多款本地 AI 编程工具的会话日志，让你随时掌握实时生成速率（`tok/s`）、上下文窗口水位（`Ctx`）、模型调用分布与精准费用，**全程纯本地只读解析，数据绝不离开本机**。
+
+### ⚡ 实时 Token 速率轮廓流光与裂纹闪电
+
+<img src="assets/promo/aura-speed-showcase.png" alt="实时 Token 速率轮廓流光与裂纹闪电" width="100%" />
+
+- **曲率视觉等速相位映射**：针对胶囊半圆端头与面板圆角引入弧长自适应速度补偿，消除传统轮廓动画在弯道处的视觉加速感。
+- **双对称防粘连轨道**：高并发高转速下自动维持双轨道黄金间距，杜绝首尾粘连与视觉闪烁。
+- **> 500 tok/s 瞬态裂纹闪电**：多 Agent 并发生成速率突破 `500 tok/s` 时，沿轮廓边界击穿生成高频分叉超细电弧，直观反馈满载算力爆发。
+- **迷你胶囊 3D 景深轮播**：基于临界微弹性阻尼弹簧物理（`ω=9.5, ζ=0.88`），自动轮播当前活跃 AI 引擎图标，待机自动停帧实现 **0.0% CPU 占用**。
+
+### 🪟 纯原生 Rust + Win32 + Direct2D 交互体验
+
+<img src="assets/promo/widget-features-bento.png" alt="纯原生悬浮窗 4 大核心交互场景" width="100%" />
+
+| 核心模块 | 原生实现与体验亮点 |
+| :--- | :--- |
+| **实时会话与模型榜** | 实时解析各 Harness 当前工作区项目与 Git 分支、真实上下文窗口占比（`200K / 256K / 512K / 1M Ctx`）、Subagent 并发计数及模型排名跃升 `▲` 高亮 |
+| **自绘暗色毛玻璃菜单** | 彻底告别 Win32 原生白底弹窗，Direct2D 自绘暗色毛玻璃下拉列表，支持统计周期（今日/近7天/本月/全部）与采样频率（最低 `0.5秒 极速实时`）秒切 |
+| **多源免 Key 在线定价** | 顶部 `$` 按钮支持一键并发从 **LiteLLM / models.dev / Pydantic genai-prices / OpenRouter** 同步最新单价，更新后热生效重算，无需重启与 API Key |
+| **原生自动更新闭环** | 内置 WinHTTP 自动检测 GitHub Releases 新版本，支持 CDN `302` 跳转、流式 `SHA-256` 完整性校验及 `/AUTOUPDATE` 静默覆盖升级自动重启 |
+
+### 📊 一键直达本地完整分析看板（`codeburn web`）
+
+<img src="assets/promo/web-dashboard-showcase.png" alt="本地完整数据分析看板" width="100%" />
+
+点击悬浮窗右下角 **「查看完整数据 ↗」** 或托盘菜单即可在浏览器拉起本地 Web 看板（默认 `127.0.0.1:3847`，采用 Web Worker 心跳检测，关闭所有标签页后自动休眠释放资源）：
+
+- **多维趋势与 7×24 活跃热力图（Punchcard）**：按小时 / 按天聚合多模型与多项目花费/Token 曲线，直观回溯全周编码节奏。
+- **会话级精确速度榜（Exact `tok/s`）与成本洞察**：按花费、净/含缓存 Token、生成速度与缓存节省金额自由检索排序。
+- **Context Explorer 上下文逐层透视**：精确拆解工具返回结果、思考推理（Reasoning）、工具调用与对话正文的 Token 占比及上下文压缩次数。
+- **明暗双主题与局域网多设备汇总**：支持深浅色无缝切换与受信任局域网内多台开发机用量聚合。
+
+### 🚀 极致性能基准与纯本地只读架构
+
+<img src="assets/promo/performance-architecture.png" alt="性能基准对比与纯本地只读隐私架构" width="100%" />
+
+| 关键指标 | CodeBurn Live (`native-widget/`) | 传统 Electron 桌面端 | 提升幅度 |
+| :--- | :--- | :--- | :--- |
+| **常驻内存占用** | **16 – 35 MB**（单进程原生） | 250+ MB | **↓ ~88%** |
+| **Windows 安装包体积** | **~5.5 MB**（静态链接 CRT · 零依赖） | 95+ MB | **↓ ~94%** |
+| **增量文件监听延迟** | **< 20 ms**（`notify` 事件驱动） | 100 – 500 ms | **5× – 25× 更快** |
+| **待机 CPU 占用** | **0.0%**（无动效自动停帧休眠） | 1 – 3% | **零后台扰动** |
+| **隐私与安全边界** | **100% 本地只读解析**（零进程探测 / 零 RPC 探针 / 零遥测） | — | 断网离线可用 |
+
+---
+
+## 🧩 支持的本地 AI 编程引擎
+
+自动发现并统一归一化以下本地工具日志（持续扩充中）：
+
+- **Antigravity**（纯本地只读 SQLite & 磁盘缓存解析工作区、分支与真实上下文上限）
+- **Claude Code** · **OpenAI Codex** · **Cursor / Cursor Agent** · **DeepSeek Harness**
+- **Gemini CLI** · **GitHub Copilot** · **Kimi CLI / Kimi Code** · **OpenCode** · **Cline** · **Devin** · **Warp** · **Zed** 等 20+ 生态工具
+
+---
+
+## 📦 下载与安装（Windows）
+
+1. 前往本仓库 **[Releases 页面](https://github.com/hcb1135/codeburn-live/releases/latest)** 下载最新的 `CodeBurn-Setup-<version>.exe`（约 `5.5 MB`，已内置运行时，零前置依赖）。
+2. 双击安装即可自动启动桌面实时悬浮胶囊与系统托盘图标。
+3. 后续版本可在面板提示栏或系统托盘右键菜单 **「检查软件更新」** 一键无感升级。
+
+> 常用 CLI 命令同样开箱即用：
+> - `codeburn web` — 启动本地完整数据 Web 看板
+> - `codeburn pricing-status` — 查看当前本地模型价格库状态与数据来源
+> - `codeburn pricing-refresh` — 立即从多源公开 API 并发刷新最新模型单价
+
+---
+
+## 🛠 从源码构建
 
 ### 环境要求
 - Node.js `>= 22.15`
 - Rust 工具链（`stable-x86_64-pc-windows-msvc`）
-- NSIS（可选，用于打包 Windows 安装程序）
+- NSIS（可选，仅打包 Windows 安装程序时需要）
 
 ### 构建步骤
 
@@ -63,8 +146,10 @@ node scripts/build-installer.mjs
 
 安装包产物位于 `native-widget/release/CodeBurn-Setup-<version>.exe`。
 
-## 开源许可与商标说明
+---
+
+## 📄 开源许可与商标说明
 
 - 本仓库代码遵循 **MIT License**，详见 [LICENSE](LICENSE)。
 - 第三方组件、图标与衍生代码归属声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-- 界面中展示的各 AI 工具与模型厂商名称、图标均归各自权利人所有，仅用于标识本工具支持解析的本地日志来源，不代表任何官方关联或背书。
+- 界面及宣传素材中展示的各 AI 工具与模型厂商名称、图标均归各自权利人所有，仅用于标识本工具支持解析的本地日志来源，不代表任何官方关联或背书。
