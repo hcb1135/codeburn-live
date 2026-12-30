@@ -84,7 +84,7 @@
 | 关键指标 | CodeBurn Live (`native-widget/`) | 传统 Electron 桌面端 | 提升幅度 |
 | :--- | :--- | :--- | :--- |
 | **常驻内存占用** | **16 – 35 MB**（单进程原生） | 250+ MB | **↓ ~88%** |
-| **Windows 安装包体积** | **~5.5 MB**（静态链接 CRT · 零依赖） | 95+ MB | **↓ ~94%** |
+| **Windows 安装包体积** | **~27.3 MB**（含内置 Node.js 运行时；原生主程序仅 **2.55 MB**） | 95+ MB | **↓ ~71%** |
 | **增量文件监听延迟** | **< 20 ms**（`notify` 事件驱动） | 100 – 500 ms | **5× – 25× 更快** |
 | **待机 CPU 占用** | **0.0%**（无动效自动停帧休眠） | 1 – 3% | **零后台扰动** |
 | **隐私与安全边界** | **100% 本地只读解析**（零进程探测 / 零 RPC 探针 / 零遥测） | — | 断网离线可用 |
@@ -103,7 +103,7 @@
 
 ## 📦 下载与安装（Windows）
 
-1. 前往本仓库 **[Releases 页面](https://github.com/hcb1135/codeburn-live/releases/latest)** 下载最新的 `CodeBurn-Setup-<version>.exe`（约 `5.5 MB`，已内置运行时，零前置依赖）。
+1. 前往本仓库 **[Releases 页面](https://github.com/hcb1135/codeburn-live/releases/latest)** 下载最新的 `CodeBurn-Setup-<version>.exe`（约 `27.3 MB`，静态链接 CRT 并随包内置 Node.js 运行时实现零前置依赖；纯原生主程序 `CodeBurn.exe` 仅 `2.55 MB`）。
 2. 双击安装即可自动启动桌面实时悬浮胶囊与系统托盘图标。
 3. 后续版本可在面板提示栏或系统托盘右键菜单 **「检查软件更新」** 一键无感升级。
 
